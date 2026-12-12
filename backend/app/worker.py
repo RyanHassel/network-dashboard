@@ -14,7 +14,7 @@ import asyncpg
 import httpx
 import redis.asyncio as aioredis
 
-from app.db_schema import ensure_dynamic_config_tables
+from app.db_schema import ensure_dynamic_config_tables, run_startup_maintenance
 from app.icmp_poller import ICMPPoller
 from app.scanner import SubnetScanner
 from app.snmp_poller import SNMPPoller
@@ -603,7 +603,8 @@ async def main() -> None:
     if pool is None:
         raise RuntimeError("Could not connect to TimescaleDB.")
 
-    await ensure_dynamic_config_tables(pool)
+    await ensure_dynamic_config_tables(pool, run_maintenance=False)
+    maintenance_task = asyncio.create_task(run_startup_maintenance(pool))
 
     redis_client = aioredis.from_url(REDIS_URL, decode_responses=True)
 
@@ -682,6 +683,12 @@ async def main() -> None:
         ),
     )
 
+    if not maintenance_task.done():
+        maintenance_task.cancel()
+        try:
+            await maintenance_task
+        except asyncio.CancelledError:
+            pass
     await redis_client.aclose()
     await pool.close()
 

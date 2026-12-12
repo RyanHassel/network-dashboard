@@ -2401,6 +2401,7 @@ class SNMPPoller:
         self._live_if_speeds: Dict[Tuple[str, int], int] = {}
         self._live_dev_max_speed: Dict[str, float] = {}
         self._device_locks: Dict[str, asyncio.Lock] = {}
+        self._static_if_cache: Dict[str, Tuple[float, Dict[str, Dict[str, str]]]] = {}
 
     @staticmethod
     def _build_auth_args(profile: Dict[str, Any]) -> List[str]:
@@ -3314,6 +3315,7 @@ class SNMPPoller:
         target_cfg: Dict[str, Any],
         pool: asyncpg.Pool,
         redis_client: aioredis.Redis,
+        force_refresh: bool = False,
     ) -> Optional[Dict[str, Any]]:
         target = str(target_cfg["device_ip"]).strip()
         lock = self._device_locks.get(target)
@@ -3321,13 +3323,16 @@ class SNMPPoller:
             lock = asyncio.Lock()
             self._device_locks[target] = lock
         async with lock:
-            return await self._poll_single_device_locked(target_cfg, pool, redis_client)
+            return await self._poll_single_device_locked(
+                target_cfg, pool, redis_client, force_refresh=force_refresh
+            )
 
     async def _poll_single_device_locked(
         self,
         target_cfg: Dict[str, Any],
         pool: asyncpg.Pool,
         redis_client: aioredis.Redis,
+        force_refresh: bool = False,
     ) -> Optional[Dict[str, Any]]:
         target = str(target_cfg["device_ip"]).strip()
         label = str(target_cfg.get("label") or "").strip()
@@ -3397,6 +3402,20 @@ class SNMPPoller:
             )
             return data, time.time()
 
+        cached_entry = self._static_if_cache.get(target)
+        use_static_cache = (
+            not force_refresh
+            and cached_entry is not None
+            and (time.monotonic() - cached_entry[0]) < 300.0
+        )
+
+        async def _cached_or_walk(cache_key: str, oid_prefix: str) -> Dict[str, str]:
+            if use_static_cache and cached_entry is not None:
+                return cached_entry[1].get(cache_key, {})
+            return await self._snmp_walk_oid(
+                target, port, auth_args, oid_prefix, sem=dev_sem, stats=poll_stats
+            )
+
         # Walk interface tables, IP address table, HR processor load, and vendor enrichment MIBs
         (
             if_names,
@@ -3428,17 +3447,17 @@ class SNMPPoller:
             enrichment,
         ) = await asyncio.gather(
             self._snmp_walk_oid(target, port, auth_args, OID_IF_NAME, sem=dev_sem, stats=poll_stats),
-            self._snmp_walk_oid(target, port, auth_args, OID_IF_DESCR, sem=dev_sem, stats=poll_stats),
-            self._snmp_walk_oid(target, port, auth_args, OID_IF_TYPE, sem=dev_sem, stats=poll_stats),
-            self._snmp_walk_oid(target, port, auth_args, OID_IF_MTU, sem=dev_sem, stats=poll_stats),
+            _cached_or_walk("if_descrs", OID_IF_DESCR),
+            _cached_or_walk("if_types", OID_IF_TYPE),
+            _cached_or_walk("if_mtus", OID_IF_MTU),
             self._snmp_walk_oid(target, port, auth_args, OID_IF_ALIAS, sem=dev_sem, stats=poll_stats),
             self._snmp_walk_oid(target, port, auth_args, OID_IF_HIGH_SPEED, sem=dev_sem, stats=poll_stats),
             self._snmp_walk_oid(target, port, auth_args, OID_IF_SPEED, sem=dev_sem, stats=poll_stats),
-            self._snmp_walk_oid(target, port, auth_args, OID_IF_PHYS_ADDR, sem=dev_sem, stats=poll_stats),
+            _cached_or_walk("if_phys", OID_IF_PHYS_ADDR),
             self._snmp_walk_oid(target, port, auth_args, OID_IF_ADMIN_STATUS, sem=dev_sem, stats=poll_stats),
             self._snmp_walk_oid(target, port, auth_args, OID_IF_OPER_STATUS, sem=dev_sem, stats=poll_stats),
             self._snmp_walk_oid(target, port, auth_args, OID_IF_LAST_CHANGE, sem=dev_sem, stats=poll_stats),
-            self._snmp_walk_oid(target, port, auth_args, OID_DOT3_DUPLEX, sem=dev_sem, stats=poll_stats),
+            _cached_or_walk("if_duplex", OID_DOT3_DUPLEX),
             _timed_walk(OID_IF_HC_IN_OCTETS),
             _timed_walk(OID_IF_HC_OUT_OCTETS),
             _timed_walk(OID_IF_HC_IN_UCAST_PKTS),
@@ -3466,6 +3485,17 @@ class SNMPPoller:
                 poll_stats=poll_stats,
             ),
         )
+        if not use_static_cache and (if_descrs or if_types or if_phys):
+            self._static_if_cache[target] = (
+                time.monotonic(),
+                {
+                    "if_descrs": if_descrs,
+                    "if_types": if_types,
+                    "if_mtus": if_mtus,
+                    "if_phys": if_phys,
+                    "if_duplex": if_duplex,
+                },
+            )
 
         if enrichment.get("detected_vendor_name"):
             vendor_name = enrichment["detected_vendor_name"]
@@ -4303,7 +4333,9 @@ class SNMPPoller:
                 target_ip,
             )
             if row:
-                return await self._poll_single_device(dict(row), pool, redis_client)
+                return await self._poll_single_device(
+                    dict(row), pool, redis_client, force_refresh=True
+                )
 
             profiles = [
                 dict(p)
@@ -4337,7 +4369,9 @@ class SNMPPoller:
                         prof["id"],
                     )
                 target_cfg = {**prof, "device_ip": target_ip, "label": ""}
-                return await self._poll_single_device(target_cfg, pool, redis_client)
+                return await self._poll_single_device(
+                    target_cfg, pool, redis_client, force_refresh=True
+                )
         return None
 
     async def auto_discover_and_rematch_devices(
@@ -4497,7 +4531,10 @@ class SNMPPoller:
         if not targets:
             return []
 
-        tasks = [self._poll_single_device(t, pool, redis_client) for t in targets]
+        tasks = [
+            self._poll_single_device(t, pool, redis_client, force_refresh=force_rematch)
+            for t in targets
+        ]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         valid: List[Dict[str, Any]] = []
         for res in results:

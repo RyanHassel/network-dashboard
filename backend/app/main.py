@@ -27,6 +27,7 @@ from app.db_schema import (
     ensure_device_ids,
     ensure_dynamic_config_tables,
     repair_implausible_snmp_spikes,
+    run_startup_maintenance,
 )
 from app.icmp_poller import resolve_reverse_dns
 from app.mib_catalog import (
@@ -478,11 +479,19 @@ async def lifespan(app: FastAPI):
         except Exception as exc:
             logger.warning("Waiting for TimescaleDB (%d/15): %s", attempt, exc)
             await asyncio.sleep(2)
+    maintenance_task: Optional[asyncio.Task[Any]] = None
     if db_pool is not None:
-        await ensure_dynamic_config_tables(db_pool)
+        await ensure_dynamic_config_tables(db_pool, run_maintenance=False)
+        maintenance_task = asyncio.create_task(run_startup_maintenance(db_pool))
     redis_client = aioredis.from_url(REDIS_URL, decode_responses=True)
     await _reconcile_update_progress()
     yield
+    if maintenance_task and not maintenance_task.done():
+        maintenance_task.cancel()
+        try:
+            await maintenance_task
+        except asyncio.CancelledError:
+            pass
     if redis_client:
         await redis_client.aclose()
     if db_pool:
@@ -1905,11 +1914,25 @@ async def get_overview_graph_options() -> Dict[str, Any]:
                 {clean_in_z} AS in_bps,
                 {clean_out_z} AS out_bps
             FROM snmp_metrics_raw
-            WHERE time > NOW() - INTERVAL '7 days'
+            WHERE time > NOW() - INTERVAL '24 hours'
               AND {_NON_LOOPBACK_SQL}
             ORDER BY device_ip, if_index, time DESC
             """
         )
+        if not if_rows:
+            if_rows = await conn.fetch(
+                f"""
+                SELECT DISTINCT ON (device_ip, if_index)
+                    device_ip, if_index, if_name, if_descr, if_alias,
+                    if_speed_bps, if_oper_status,
+                    {clean_in_z} AS in_bps,
+                    {clean_out_z} AS out_bps
+                FROM snmp_metrics_raw
+                WHERE time > NOW() - INTERVAL '7 days'
+                  AND {_NON_LOOPBACK_SQL}
+                ORDER BY device_ip, if_index, time DESC
+                """
+            )
         opt_id_map = await ensure_device_ids(
             conn,
             [str(hr["ip_address"]).strip() for hr in host_rows if hr["ip_address"]]
@@ -2650,6 +2673,44 @@ def _series_has_gap(
     return False
 
 
+def _series_has_internal_gap(rows: List[Any], bucket_sec: int) -> bool:
+    """Returns True if any consecutive gap exceeds max_gap."""
+    if len(rows) < 2:
+        return False
+    max_gap = max(float(bucket_sec) * 2.0, 3600.0)
+    for idx in range(1, len(rows)):
+        if (rows[idx]["bucket"] - rows[idx - 1]["bucket"]).total_seconds() > max_gap:
+            return True
+    return False
+
+
+async def _fetch_latest_snmp_interfaces(
+    conn: asyncpg.Connection,
+    device_ip: str,
+    select_cols_sql: str,
+) -> List[asyncpg.Record]:
+    """Fetches latest interface rows from hot 24h chunk first, falling back to 7d then unbounded."""
+    for time_clause in (
+        "AND time > NOW() - INTERVAL '24 hours'",
+        "AND time > NOW() - INTERVAL '7 days'",
+        "",
+    ):
+        rows = await conn.fetch(
+            f"""
+            SELECT DISTINCT ON (if_index)
+                {select_cols_sql}
+            FROM snmp_metrics_raw
+            WHERE device_ip = $1
+              {time_clause}
+            ORDER BY if_index ASC, time DESC
+            """,
+            device_ip,
+        )
+        if rows:
+            return rows
+    return []
+
+
 async def _query_overview_traffic_series(
     conn: asyncpg.Connection,
     range_key: str = "1d",
@@ -2753,33 +2814,61 @@ async def _query_overview_traffic_series(
         agg_bucket_sec = 3600 if rk == "7d" else bucket_sec
         if not wan_history or (
             rk in ("7d", "1m")
-            and _series_has_gap(wan_history, now_utc, interval_sec, agg_bucket_sec, check_leading=True)
+            and _series_has_gap(wan_history, now_utc, interval_sec, agg_bucket_sec, check_leading=False)
         ):
             raw_bucket = "1 hour" if (rk == "7d" and wan_history) else sql_bucket
-            raw_rows = await conn.fetch(
-                f"""
-                SELECT bucket,
-                       SUM(if_rx) AS rx_bps,
-                       SUM(if_tx) AS tx_bps,
-                       0.0 AS latency_ms
-                FROM (
-                    SELECT time_bucket('{raw_bucket}', time) AS bucket,
-                           device_ip,
-                           if_index,
-                           AVG({clean_raw_in}) AS if_rx,
-                           AVG({clean_raw_out}) AS if_tx
-                    FROM snmp_metrics_raw
-                    WHERE time > NOW() - INTERVAL '{sql_interval}'
-                      AND {custom_where}
-                    GROUP BY bucket, device_ip, if_index
-                ) sub
-                GROUP BY bucket
-                ORDER BY bucket ASC
-                """,
-                all_if_ips,
-                spec_ips,
-                spec_indices,
-            )
+            if wan_history and not _series_has_internal_gap(wan_history, agg_bucket_sec):
+                raw_since = wan_history[-1]["bucket"] - timedelta(seconds=agg_bucket_sec)
+                raw_rows = await conn.fetch(
+                    f"""
+                    SELECT bucket,
+                           SUM(if_rx) AS rx_bps,
+                           SUM(if_tx) AS tx_bps,
+                           0.0 AS latency_ms
+                    FROM (
+                        SELECT time_bucket('{raw_bucket}', time) AS bucket,
+                               device_ip,
+                               if_index,
+                               AVG({clean_raw_in}) AS if_rx,
+                               AVG({clean_raw_out}) AS if_tx
+                        FROM snmp_metrics_raw
+                        WHERE time >= $4
+                          AND {custom_where}
+                        GROUP BY bucket, device_ip, if_index
+                    ) sub
+                    GROUP BY bucket
+                    ORDER BY bucket ASC
+                    """,
+                    all_if_ips,
+                    spec_ips,
+                    spec_indices,
+                    raw_since,
+                )
+            else:
+                raw_rows = await conn.fetch(
+                    f"""
+                    SELECT bucket,
+                           SUM(if_rx) AS rx_bps,
+                           SUM(if_tx) AS tx_bps,
+                           0.0 AS latency_ms
+                    FROM (
+                        SELECT time_bucket('{raw_bucket}', time) AS bucket,
+                               device_ip,
+                               if_index,
+                               AVG({clean_raw_in}) AS if_rx,
+                               AVG({clean_raw_out}) AS if_tx
+                        FROM snmp_metrics_raw
+                        WHERE time > NOW() - INTERVAL '{sql_interval}'
+                          AND {custom_where}
+                        GROUP BY bucket, device_ip, if_index
+                    ) sub
+                    GROUP BY bucket
+                    ORDER BY bucket ASC
+                    """,
+                    all_if_ips,
+                    spec_ips,
+                    spec_indices,
+                )
             if wan_history:
                 if raw_rows:
                     wan_history = _merge_traffic_gap_buckets(
@@ -2803,9 +2892,9 @@ async def _query_overview_traffic_series(
             """
         )
 
-        # Detect leading, trailing, or internal gaps in UniFi gateway history and backfill from SNMP WAN
+        # Detect trailing or internal gaps in UniFi gateway history and backfill from SNMP WAN
         if wan_history and _series_has_gap(
-            wan_history, now_utc, interval_sec, bucket_sec, check_leading=True
+            wan_history, now_utc, interval_sec, bucket_sec, check_leading=False
         ):
             gw_ip = await conn.fetchval(
                 """
@@ -2840,7 +2929,7 @@ async def _query_overview_traffic_series(
                     SELECT if_index
                     FROM snmp_metrics_raw
                     WHERE device_ip = $1
-                      AND time > NOW() - INTERVAL '{sql_interval}'
+                      AND time > NOW() - INTERVAL '24 hours'
                       AND {_NON_LOOPBACK_SQL}
                     GROUP BY if_index
                     ORDER BY
@@ -2858,6 +2947,30 @@ async def _query_overview_traffic_series(
                     """,
                     gw_ip_str,
                 )
+                if wan_if_index is None:
+                    wan_if_index = await conn.fetchval(
+                        f"""
+                        SELECT if_index
+                        FROM snmp_metrics_raw
+                        WHERE device_ip = $1
+                          AND time > NOW() - INTERVAL '{sql_interval}'
+                          AND {_NON_LOOPBACK_SQL}
+                        GROUP BY if_index
+                        ORDER BY
+                            MAX(
+                                CASE
+                                    WHEN COALESCE(if_name, '') ~* '^(eth8|eth9|eth10|ppp|wan)'
+                                      OR COALESCE(if_descr, '') ~* 'wan'
+                                      OR COALESCE(if_alias, '') ~* 'wan'
+                                    THEN 1
+                                    ELSE 0
+                                END
+                            ) DESC,
+                            AVG(COALESCE({clean_raw_in}, 0) + COALESCE({clean_raw_out}, 0)) DESC
+                        LIMIT 1
+                        """,
+                        gw_ip_str,
+                    )
                 if wan_if_index is not None:
                     wan_if_int = int(wan_if_index)
                     fb_rows: List[Any] = []
@@ -2902,28 +3015,50 @@ async def _query_overview_traffic_series(
 
                     fb_bucket = "1 hour" if rk == "7d" else sql_bucket
                     fb_bucket_sec = 3600 if rk == "7d" else bucket_sec
-                    if rk not in ("7d", "1m") or _series_has_gap(
-                        fb_rows, now_utc, interval_sec, fb_bucket_sec, check_leading=True
+                    if rk not in ("7d", "1m") or not fb_rows or _series_has_gap(
+                        fb_rows, now_utc, interval_sec, fb_bucket_sec, check_leading=False
                     ):
                         raw_fb_bucket = fb_bucket if rk in ("7d", "1m") else sql_bucket
-                        fb_raw_rows = list(
-                            await conn.fetch(
-                                f"""
-                                SELECT time_bucket('{raw_fb_bucket}', time) AS bucket,
-                                       AVG({clean_raw_in}) AS rx_bps,
-                                       AVG({clean_raw_out}) AS tx_bps,
-                                       0.0 AS latency_ms
-                                FROM snmp_metrics_raw
-                                WHERE device_ip = $1
-                                  AND if_index = $2
-                                  AND time > NOW() - INTERVAL '{sql_interval}'
-                                GROUP BY bucket
-                                ORDER BY bucket ASC
-                                """,
-                                gw_ip_str,
-                                wan_if_int,
+                        if fb_rows and not _series_has_internal_gap(fb_rows, fb_bucket_sec):
+                            fb_since = fb_rows[-1]["bucket"] - timedelta(seconds=fb_bucket_sec)
+                            fb_raw_rows = list(
+                                await conn.fetch(
+                                    f"""
+                                    SELECT time_bucket('{raw_fb_bucket}', time) AS bucket,
+                                           AVG({clean_raw_in}) AS rx_bps,
+                                           AVG({clean_raw_out}) AS tx_bps,
+                                           0.0 AS latency_ms
+                                    FROM snmp_metrics_raw
+                                    WHERE device_ip = $1
+                                      AND if_index = $2
+                                      AND time >= $3
+                                    GROUP BY bucket
+                                    ORDER BY bucket ASC
+                                    """,
+                                    gw_ip_str,
+                                    wan_if_int,
+                                    fb_since,
+                                )
                             )
-                        )
+                        else:
+                            fb_raw_rows = list(
+                                await conn.fetch(
+                                    f"""
+                                    SELECT time_bucket('{raw_fb_bucket}', time) AS bucket,
+                                           AVG({clean_raw_in}) AS rx_bps,
+                                           AVG({clean_raw_out}) AS tx_bps,
+                                           0.0 AS latency_ms
+                                    FROM snmp_metrics_raw
+                                    WHERE device_ip = $1
+                                      AND if_index = $2
+                                      AND time > NOW() - INTERVAL '{sql_interval}'
+                                    GROUP BY bucket
+                                    ORDER BY bucket ASC
+                                    """,
+                                    gw_ip_str,
+                                    wan_if_int,
+                                )
+                            )
                         if fb_rows:
                             if fb_raw_rows:
                                 fb_rows = _merge_traffic_gap_buckets(
@@ -2984,30 +3119,55 @@ async def _query_overview_traffic_series(
             agg_bucket_sec = 3600 if rk == "7d" else bucket_sec
             if not wan_history or (
                 rk in ("7d", "1m")
-                and _series_has_gap(wan_history, now_utc, interval_sec, agg_bucket_sec, check_leading=True)
+                and _series_has_gap(wan_history, now_utc, interval_sec, agg_bucket_sec, check_leading=False)
             ):
                 raw_bucket = "1 hour" if (rk == "7d" and wan_history) else sql_bucket
-                raw_rows = await conn.fetch(
-                    f"""
-                    SELECT bucket,
-                           SUM(if_rx) AS rx_bps,
-                           SUM(if_tx) AS tx_bps,
-                           0.0 AS latency_ms
-                    FROM (
-                        SELECT time_bucket('{raw_bucket}', time) AS bucket,
-                               device_ip,
-                               if_index,
-                               AVG({clean_raw_in}) AS if_rx,
-                               AVG({clean_raw_out}) AS if_tx
-                        FROM snmp_metrics_raw
-                        WHERE time > NOW() - INTERVAL '{sql_interval}'
-                          AND {_NON_LOOPBACK_SQL}
-                        GROUP BY bucket, device_ip, if_index
-                    ) sub
-                    GROUP BY bucket
-                    ORDER BY bucket ASC
-                    """
-                )
+                if wan_history and not _series_has_internal_gap(wan_history, agg_bucket_sec):
+                    raw_since = wan_history[-1]["bucket"] - timedelta(seconds=agg_bucket_sec)
+                    raw_rows = await conn.fetch(
+                        f"""
+                        SELECT bucket,
+                               SUM(if_rx) AS rx_bps,
+                               SUM(if_tx) AS tx_bps,
+                               0.0 AS latency_ms
+                        FROM (
+                            SELECT time_bucket('{raw_bucket}', time) AS bucket,
+                                   device_ip,
+                                   if_index,
+                                   AVG({clean_raw_in}) AS if_rx,
+                                   AVG({clean_raw_out}) AS if_tx
+                            FROM snmp_metrics_raw
+                            WHERE time >= $1
+                              AND {_NON_LOOPBACK_SQL}
+                            GROUP BY bucket, device_ip, if_index
+                        ) sub
+                        GROUP BY bucket
+                        ORDER BY bucket ASC
+                        """,
+                        raw_since,
+                    )
+                else:
+                    raw_rows = await conn.fetch(
+                        f"""
+                        SELECT bucket,
+                               SUM(if_rx) AS rx_bps,
+                               SUM(if_tx) AS tx_bps,
+                               0.0 AS latency_ms
+                        FROM (
+                            SELECT time_bucket('{raw_bucket}', time) AS bucket,
+                                   device_ip,
+                                   if_index,
+                                   AVG({clean_raw_in}) AS if_rx,
+                                   AVG({clean_raw_out}) AS if_tx
+                            FROM snmp_metrics_raw
+                            WHERE time > NOW() - INTERVAL '{sql_interval}'
+                              AND {_NON_LOOPBACK_SQL}
+                            GROUP BY bucket, device_ip, if_index
+                        ) sub
+                        GROUP BY bucket
+                        ORDER BY bucket ASC
+                        """
+                    )
                 if wan_history:
                     if raw_rows:
                         wan_history = _merge_traffic_gap_buckets(
@@ -3181,34 +3341,42 @@ async def get_snmp_interfaces(device_ip: Optional[str] = None) -> Dict[str, Any]
     c_out_z = _clean_bps_sql("out_bps", coalesce_zero=True)
     async with pool.acquire() as conn:
         if device_ip:
-            rows = await conn.fetch(
-                f"""
-                SELECT DISTINCT ON (device_ip, if_index)
-                    device_ip, hostname, if_index, if_name, if_descr, if_alias,
-                    if_speed_bps, if_oper_status,
-                    {c_in_z} AS in_bps,
-                    {c_out_z} AS out_bps,
-                    in_errors, out_errors, cpu_usage, sys_uptime, time
-                FROM snmp_metrics_raw
-                WHERE device_ip = $1 AND time > NOW() - INTERVAL '24 hours'
-                ORDER BY device_ip, if_index, time DESC
-                """,
-                device_ip,
-            )
+            rows: List[asyncpg.Record] = []
+            for win in ("2 hours", "24 hours"):
+                rows = await conn.fetch(
+                    f"""
+                    SELECT DISTINCT ON (device_ip, if_index)
+                        device_ip, hostname, if_index, if_name, if_descr, if_alias,
+                        if_speed_bps, if_oper_status,
+                        {c_in_z} AS in_bps,
+                        {c_out_z} AS out_bps,
+                        in_errors, out_errors, cpu_usage, sys_uptime, time
+                    FROM snmp_metrics_raw
+                    WHERE device_ip = $1 AND time > NOW() - INTERVAL '{win}'
+                    ORDER BY device_ip, if_index, time DESC
+                    """,
+                    device_ip,
+                )
+                if rows:
+                    break
         else:
-            rows = await conn.fetch(
-                f"""
-                SELECT DISTINCT ON (device_ip, if_index)
-                    device_ip, hostname, if_index, if_name, if_descr, if_alias,
-                    if_speed_bps, if_oper_status,
-                    {c_in_z} AS in_bps,
-                    {c_out_z} AS out_bps,
-                    in_errors, out_errors, cpu_usage, sys_uptime, time
-                FROM snmp_metrics_raw
-                WHERE time > NOW() - INTERVAL '24 hours'
-                ORDER BY device_ip, if_index, time DESC
-                """
-            )
+            rows = []
+            for win in ("2 hours", "24 hours"):
+                rows = await conn.fetch(
+                    f"""
+                    SELECT DISTINCT ON (device_ip, if_index)
+                        device_ip, hostname, if_index, if_name, if_descr, if_alias,
+                        if_speed_bps, if_oper_status,
+                        {c_in_z} AS in_bps,
+                        {c_out_z} AS out_bps,
+                        in_errors, out_errors, cpu_usage, sys_uptime, time
+                    FROM snmp_metrics_raw
+                    WHERE time > NOW() - INTERVAL '{win}'
+                    ORDER BY device_ip, if_index, time DESC
+                    """
+                )
+                if rows:
+                    break
         if_id_map = await ensure_device_ids(
             conn, [str(r["device_ip"]).strip() for r in rows if r["device_ip"]]
         )
@@ -3544,17 +3712,19 @@ async def get_snmp_telemetry(
             """
         )
 
-        raw_buckets = await conn.fetch(
-            f"""
-            SELECT time_bucket('{sql_bucket}', time) AS bucket,
-                   COUNT(*) AS interface_samples,
-                   COUNT(DISTINCT device_ip) AS devices_polled
-            FROM snmp_metrics_raw
-            WHERE time > NOW() - INTERVAL '{sql_interval}'
-            GROUP BY bucket
-            ORDER BY bucket ASC
-            """
-        )
+        raw_buckets: List[asyncpg.Record] = []
+        if not poll_buckets:
+            raw_buckets = await conn.fetch(
+                f"""
+                SELECT time_bucket('{sql_bucket}', time) AS bucket,
+                       COUNT(*) AS interface_samples,
+                       COUNT(DISTINCT device_ip) AS devices_polled
+                FROM snmp_metrics_raw
+                WHERE time > NOW() - INTERVAL '{sql_interval}'
+                GROUP BY bucket
+                ORDER BY bucket ASC
+                """
+            )
 
         global_row = await conn.fetchrow(
             f"""
@@ -3608,10 +3778,21 @@ async def get_snmp_telemetry(
 
         raw_rows_24h = int(
             await conn.fetchval(
-                "SELECT COUNT(*) FROM snmp_metrics_raw WHERE time > NOW() - INTERVAL '24 hours'"
+                """
+                SELECT COALESCE(SUM(interfaces_ingested), 0)
+                FROM snmp_poll_metrics
+                WHERE time > NOW() - INTERVAL '24 hours'
+                """
             )
             or 0
         )
+        if raw_rows_24h == 0:
+            raw_rows_24h = int(
+                await conn.fetchval(
+                    "SELECT COUNT(*) FROM snmp_metrics_raw WHERE time > NOW() - INTERVAL '24 hours'"
+                )
+                or 0
+            )
         telemetry_id_map = await ensure_device_ids(
             conn, [str(r["device_ip"]).strip() for r in target_rows if r["device_ip"]]
         )
@@ -4590,22 +4771,19 @@ async def get_device_detail(device_ref: str) -> Dict[str, Any]:
 
         c_dev_in_z = _clean_bps_sql("in_bps", coalesce_zero=True)
         c_dev_out_z = _clean_bps_sql("out_bps", coalesce_zero=True)
-        snmp_if_rows = await conn.fetch(
-            f"""
-            SELECT DISTINCT ON (if_index)
-                if_index, if_name, if_descr, if_alias, if_speed_bps, if_oper_status,
-                in_octets, out_octets,
-                {c_dev_in_z} AS in_bps,
-                {c_dev_out_z} AS out_bps,
-                COALESCE(in_pps, 0) AS in_pps,
-                COALESCE(out_pps, 0) AS out_pps,
-                in_errors, out_errors,
-                in_discards, out_discards, cpu_usage, sys_uptime, time
-            FROM snmp_metrics_raw
-            WHERE device_ip = $1
-            ORDER BY if_index ASC, time DESC
-            """,
+        snmp_if_rows = await _fetch_latest_snmp_interfaces(
+            conn,
             device_ip,
+            f"""
+            if_index, if_name, if_descr, if_alias, if_speed_bps, if_oper_status,
+            in_octets, out_octets,
+            {c_dev_in_z} AS in_bps,
+            {c_dev_out_z} AS out_bps,
+            COALESCE(in_pps, 0) AS in_pps,
+            COALESCE(out_pps, 0) AS out_pps,
+            in_errors, out_errors,
+            in_discards, out_discards, cpu_usage, sys_uptime, time
+            """,
         )
 
         unifi_dev_row = await conn.fetchrow(
@@ -5271,25 +5449,22 @@ async def get_device_port_detail(
         c_out_z = _clean_bps_sql("out_bps", coalesce_zero=True)
         c_in_raw = _clean_bps_sql("in_bps")
         c_out_raw = _clean_bps_sql("out_bps")
-        all_if_rows = await conn.fetch(
-            f"""
-            SELECT DISTINCT ON (if_index)
-                if_index, if_name, if_descr, if_alias, if_speed_bps, if_oper_status,
-                in_octets, out_octets,
-                {c_in_z} AS in_bps,
-                {c_out_z} AS out_bps,
-                COALESCE(in_ucast_pkts, 0) AS in_ucast_pkts,
-                COALESCE(out_ucast_pkts, 0) AS out_ucast_pkts,
-                COALESCE(in_non_ucast_pkts, 0) AS in_non_ucast_pkts,
-                COALESCE(out_non_ucast_pkts, 0) AS out_non_ucast_pkts,
-                COALESCE(in_pps, 0) AS in_pps,
-                COALESCE(out_pps, 0) AS out_pps,
-                in_errors, out_errors, in_discards, out_discards, sys_uptime, time
-            FROM snmp_metrics_raw
-            WHERE device_ip = $1
-            ORDER BY if_index ASC, time DESC
-            """,
+        all_if_rows = await _fetch_latest_snmp_interfaces(
+            conn,
             device_ip,
+            f"""
+            if_index, if_name, if_descr, if_alias, if_speed_bps, if_oper_status,
+            in_octets, out_octets,
+            {c_in_z} AS in_bps,
+            {c_out_z} AS out_bps,
+            COALESCE(in_ucast_pkts, 0) AS in_ucast_pkts,
+            COALESCE(out_ucast_pkts, 0) AS out_ucast_pkts,
+            COALESCE(in_non_ucast_pkts, 0) AS in_non_ucast_pkts,
+            COALESCE(out_non_ucast_pkts, 0) AS out_non_ucast_pkts,
+            COALESCE(in_pps, 0) AS in_pps,
+            COALESCE(out_pps, 0) AS out_pps,
+            in_errors, out_errors, in_discards, out_discards, sys_uptime, time
+            """,
         )
 
         ext_raw = snmp_sys_row["extended_metrics"] if snmp_sys_row else {}

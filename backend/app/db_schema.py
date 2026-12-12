@@ -416,78 +416,101 @@ async def repair_jumped_device_ids(conn: asyncpg.Connection) -> None:
         logger.warning("device_registry ID compaction skipped: %s", exc)
 
 
-async def ensure_dynamic_config_tables(pool: asyncpg.Pool) -> None:
+async def ensure_dynamic_config_tables(
+    pool: asyncpg.Pool,
+    run_maintenance: bool = True,
+) -> None:
     """Ensures dynamic configuration tables and default settings exist."""
+    ddl_lock_id = 8419200
     async with pool.acquire() as conn:
-        await conn.execute(DYNAMIC_CONFIG_DDL)
-        await backfill_device_registry(conn)
-        await repair_jumped_device_ids(conn)
-
-        for tbl, ret_days in (
-            ("snmp_poll_metrics", 30),
-            ("ups_metrics_raw", 180),
-            ("wireless_metrics_raw", 180),
-            ("device_system_metrics_raw", 180),
-            ("icmp_metrics_raw", 90),
-        ):
-            try:
-                await conn.execute(
-                    f"SELECT create_hypertable('{tbl}', 'time', chunk_time_interval => INTERVAL '1 day', if_not_exists => TRUE)"
-                )
-            except Exception as exc:
-                logger.debug("create_hypertable(%s) note: %s", tbl, exc)
-            try:
-                await conn.execute(
-                    f"SELECT add_retention_policy('{tbl}', INTERVAL '{ret_days} days', if_not_exists => TRUE)"
-                )
-            except Exception as exc:
-                logger.debug("add_retention_policy(%s) note: %s", tbl, exc)
-
-        # Clean up stale IF-MIB-only wireless_telemetry entries lacking radios/vaps/stations
+        await conn.execute("SELECT pg_advisory_lock($1)", ddl_lock_id)
         try:
+            await conn.execute(DYNAMIC_CONFIG_DDL)
+            await backfill_device_registry(conn)
+            await repair_jumped_device_ids(conn)
+
+            for tbl, ret_days in (
+                ("snmp_poll_metrics", 30),
+                ("ups_metrics_raw", 180),
+                ("wireless_metrics_raw", 180),
+                ("device_system_metrics_raw", 180),
+                ("icmp_metrics_raw", 90),
+            ):
+                try:
+                    await conn.execute(
+                        f"SELECT create_hypertable('{tbl}', 'time', chunk_time_interval => INTERVAL '1 day', if_not_exists => TRUE)"
+                    )
+                except Exception as exc:
+                    logger.debug("create_hypertable(%s) note: %s", tbl, exc)
+                try:
+                    await conn.execute(
+                        f"SELECT add_retention_policy('{tbl}', INTERVAL '{ret_days} days', if_not_exists => TRUE)"
+                    )
+                except Exception as exc:
+                    logger.debug("add_retention_policy(%s) note: %s", tbl, exc)
+
+            # Clean up stale IF-MIB-only wireless_telemetry entries lacking radios/vaps/stations
+            try:
+                await conn.execute(
+                    """
+                    UPDATE snmp_devices
+                    SET extended_metrics = extended_metrics - 'wireless_telemetry'
+                    WHERE extended_metrics ? 'wireless_telemetry'
+                      AND jsonb_array_length(COALESCE(extended_metrics->'wireless_telemetry'->'radios', '[]'::jsonb)) = 0
+                      AND jsonb_array_length(COALESCE(extended_metrics->'wireless_telemetry'->'vaps', '[]'::jsonb)) = 0
+                      AND jsonb_array_length(COALESCE(extended_metrics->'wireless_telemetry'->'stations', '[]'::jsonb)) = 0
+                    """
+                )
+            except Exception as exc:
+                logger.debug("stale wireless_telemetry cleanup skipped: %s", exc)
+
             await conn.execute(
                 """
-                UPDATE snmp_devices
-                SET extended_metrics = extended_metrics - 'wireless_telemetry'
-                WHERE extended_metrics ? 'wireless_telemetry'
-                  AND jsonb_array_length(COALESCE(extended_metrics->'wireless_telemetry'->'radios', '[]'::jsonb)) = 0
-                  AND jsonb_array_length(COALESCE(extended_metrics->'wireless_telemetry'->'vaps', '[]'::jsonb)) = 0
-                  AND jsonb_array_length(COALESCE(extended_metrics->'wireless_telemetry'->'stations', '[]'::jsonb)) = 0
-                """
+                INSERT INTO app_settings (key, value)
+                VALUES ('onboarding', $1::jsonb)
+                ON CONFLICT (key) DO NOTHING
+                """,
+                json.dumps({"completed": False, "skipped": False}),
             )
-        except Exception as exc:
-            logger.debug("stale wireless_telemetry cleanup skipped: %s", exc)
 
-        await conn.execute(
-            """
-            INSERT INTO app_settings (key, value)
-            VALUES ('onboarding', $1::jsonb)
-            ON CONFLICT (key) DO NOTHING
-            """,
-            json.dumps({"completed": False, "skipped": False}),
-        )
-
-        await conn.execute(
-            """
-            INSERT INTO app_settings (key, value)
-            VALUES ('isp_settings', $1::jsonb)
-            ON CONFLICT (key) DO NOTHING
-            """,
-            json.dumps({"isp_name": "", "download_mbps": 1000, "upload_mbps": 1000}),
-        )
-
-        count = await conn.fetchval("SELECT COUNT(*) FROM snmp_profiles")
-        if not count:
             await conn.execute(
                 """
-                INSERT INTO snmp_profiles (name, version, port, community, poll_interval)
-                VALUES ('Default v2c (public)', 'v2c', 161, 'public', 60)
-                ON CONFLICT (name) DO NOTHING
-                """
+                INSERT INTO app_settings (key, value)
+                VALUES ('isp_settings', $1::jsonb)
+                ON CONFLICT (key) DO NOTHING
+                """,
+                json.dumps({"isp_name": "", "download_mbps": 1000, "upload_mbps": 1000}),
             )
 
-    await repair_implausible_snmp_spikes(pool)
-    await ensure_continuous_aggregates_realtime(pool)
+            count = await conn.fetchval("SELECT COUNT(*) FROM snmp_profiles")
+            if not count:
+                await conn.execute(
+                    """
+                    INSERT INTO snmp_profiles (name, version, port, community, poll_interval)
+                    VALUES ('Default v2c (public)', 'v2c', 161, 'public', 60)
+                    ON CONFLICT (name) DO NOTHING
+                    """
+                )
+        finally:
+            try:
+                await conn.execute("SELECT pg_advisory_unlock($1)", ddl_lock_id)
+            except Exception:
+                pass
+
+    if run_maintenance:
+        await run_startup_maintenance(pool)
+
+
+async def run_startup_maintenance(pool: asyncpg.Pool) -> None:
+    """Runs deferred startup cleanup and continuous aggregate verification in background."""
+    try:
+        await repair_implausible_snmp_spikes(pool)
+    except Exception as exc:
+        logger.warning("Background SNMP spike repair error: %s", exc)
+    try:
+        await ensure_continuous_aggregates_realtime(pool)
+    except Exception as exc:
+        logger.warning("Background continuous aggregate check error: %s", exc)
 
 
 async def repair_implausible_snmp_spikes(
@@ -496,6 +519,7 @@ async def repair_implausible_snmp_spikes(
     """Zeros out historical SNMP counter-drop/zero-baseline/rate-mismatch spike artifacts across all devices."""
     updated_rows = 0
     repaired_by_device: Dict[str, int] = {}
+    lock_id = 8419202
     try:
         async with pool.acquire() as conn:
             marker_exists = bool(
@@ -503,187 +527,207 @@ async def repair_implausible_snmp_spikes(
                     "SELECT 1 FROM app_settings WHERE key = 'snmp_spike_cleanup_v2'"
                 )
             )
-            repaired_rows = await conn.fetch(
-                """
-                WITH if_caps AS (
-                    SELECT device_ip,
-                           if_index,
-                           COALESCE(MAX(NULLIF(if_speed_bps, 0)), 0) AS known_if_speed
-                    FROM snmp_metrics_raw
-                    WHERE time > NOW() - INTERVAL '7 days'
-                    GROUP BY device_ip, if_index
-                ),
-                dev_caps AS (
-                    SELECT m.device_ip,
-                           COALESCE(MAX(NULLIF(m.if_speed_bps, 0)), 0) AS known_dev_speed,
-                           COALESCE(
-                               BOOL_OR(
-                                   d.device_category ILIKE '%ups%'
-                                   OR d.device_category ILIKE '%printer%'
-                                   OR (d.extended_metrics ? 'ups_telemetry')
-                               ),
-                               FALSE
-                           ) AS is_low_bw
-                    FROM snmp_metrics_raw m
-                    LEFT JOIN snmp_devices d ON d.device_ip = m.device_ip
-                    WHERE m.time > NOW() - INTERVAL '7 days'
-                    GROUP BY m.device_ip
-                ),
-                windowed AS (
-                    SELECT time,
-                           device_ip,
-                           if_index,
-                           if_speed_bps,
-                           in_octets,
-                           out_octets,
-                           in_bps,
-                           out_bps,
-                           sys_uptime,
-                           LAG(time) OVER (PARTITION BY device_ip, if_index ORDER BY time ASC) AS prev_time,
-                           LAG(time, 2) OVER (PARTITION BY device_ip, if_index ORDER BY time ASC) AS prev2_time,
-                           LAG(in_octets) OVER (PARTITION BY device_ip, if_index ORDER BY time ASC) AS prev_in_oct,
-                           LAG(in_octets, 2) OVER (PARTITION BY device_ip, if_index ORDER BY time ASC) AS prev2_in_oct,
-                           LAG(out_octets) OVER (PARTITION BY device_ip, if_index ORDER BY time ASC) AS prev_out_oct,
-                           LAG(out_octets, 2) OVER (PARTITION BY device_ip, if_index ORDER BY time ASC) AS prev2_out_oct,
-                           LAG(sys_uptime) OVER (PARTITION BY device_ip, if_index ORDER BY time ASC) AS prev_uptime,
-                           MAX(in_octets) OVER (
-                               PARTITION BY device_ip, if_index
-                               ORDER BY time ASC
-                               ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-                           ) AS prior_max_in_oct,
-                           MAX(out_octets) OVER (
-                               PARTITION BY device_ip, if_index
-                               ORDER BY time ASC
-                               ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-                           ) AS prior_max_out_oct
-                    FROM snmp_metrics_raw
-                    WHERE time > NOW() - INTERVAL '7 days'
-                ),
-                scored AS (
-                    SELECT r.*,
-                           CASE
-                               WHEN COALESCE(NULLIF(r.if_speed_bps, 0), NULLIF(ic.known_if_speed, 0), NULLIF(dc.known_dev_speed, 0), 0) > 0
-                                   THEN LEAST(
-                                       COALESCE(NULLIF(r.if_speed_bps, 0), NULLIF(ic.known_if_speed, 0), NULLIF(dc.known_dev_speed, 0), 0)::double precision * 1.15,
-                                       40000000000.0
-                                   )
-                               WHEN dc.is_low_bw THEN 115000000.0
-                               ELSE 10000000000.0
-                           END AS row_cap_bps,
-                           COALESCE(EXTRACT(EPOCH FROM (r.time - r.prev_time)), 0.0) AS dt_sec,
-                           COALESCE(EXTRACT(EPOCH FROM (r.time - r.prev2_time)), 0.0) AS dt2_sec
-                    FROM windowed r
-                    JOIN if_caps ic ON ic.device_ip = r.device_ip AND ic.if_index = r.if_index
-                    JOIN dev_caps dc ON dc.device_ip = r.device_ip
-                    WHERE r.time > NOW() - INTERVAL '6 days'
-                ),
-                flagged AS (
-                    SELECT s.time,
-                           s.device_ip,
-                           s.if_index,
-                           (
-                               s.in_bps > s.row_cap_bps
-                               OR (s.prev_in_oct IS NULL AND s.in_bps > 0)
-                               OR (s.prev_in_oct = 0 AND s.in_bps > 0 AND (COALESCE(s.prior_max_in_oct, 0) > 0 OR s.in_bps > 5000000.0))
-                               OR (s.prev_in_oct IS NOT NULL AND s.in_octets <= s.prev_in_oct AND s.in_bps > 0)
-                               OR (COALESCE(s.prev_uptime, 0) > 0 AND COALESCE(s.sys_uptime, 0) > 0 AND s.sys_uptime < s.prev_uptime AND s.in_bps > 0)
-                               OR (
-                                   s.dt_sec >= 5.0
-                                   AND s.prev_in_oct > 0
-                                   AND s.in_octets > s.prev_in_oct
-                                   AND s.in_bps > 1000000.0
-                                   AND s.in_bps > GREATEST(
-                                       ((s.in_octets::double precision - s.prev_in_oct::double precision) * 8.0 / GREATEST(s.dt_sec, 5.0)) * 3.0,
-                                       1000000.0
-                                   )
-                               )
-                               OR (
-                                   s.dt_sec > 0.0
-                                   AND s.dt_sec < 5.0
-                                   AND s.prev2_time IS NOT NULL
-                                   AND s.dt2_sec >= 5.0
-                                   AND s.prev2_in_oct > 0
-                                   AND s.in_octets >= s.prev2_in_oct
-                                   AND s.in_bps > 10000000.0
-                                   AND s.in_bps > GREATEST(
-                                       ((s.in_octets::double precision - s.prev2_in_oct::double precision) * 8.0 / GREATEST(s.dt2_sec, 5.0)) * 4.0,
-                                       1000000.0
-                                   )
-                               )
-                           ) AS bad_in,
-                           (
-                               s.out_bps > s.row_cap_bps
-                               OR (s.prev_out_oct IS NULL AND s.out_bps > 0)
-                               OR (s.prev_out_oct = 0 AND s.out_bps > 0 AND (COALESCE(s.prior_max_out_oct, 0) > 0 OR s.out_bps > 5000000.0))
-                               OR (s.prev_out_oct IS NOT NULL AND s.out_octets <= s.prev_out_oct AND s.out_bps > 0)
-                               OR (COALESCE(s.prev_uptime, 0) > 0 AND COALESCE(s.sys_uptime, 0) > 0 AND s.sys_uptime < s.prev_uptime AND s.out_bps > 0)
-                               OR (
-                                   s.dt_sec >= 5.0
-                                   AND s.prev_out_oct > 0
-                                   AND s.out_octets > s.prev_out_oct
-                                   AND s.out_bps > 1000000.0
-                                   AND s.out_bps > GREATEST(
-                                       ((s.out_octets::double precision - s.prev_out_oct::double precision) * 8.0 / GREATEST(s.dt_sec, 5.0)) * 3.0,
-                                       1000000.0
-                                   )
-                               )
-                               OR (
-                                   s.dt_sec > 0.0
-                                   AND s.dt_sec < 5.0
-                                   AND s.prev2_time IS NOT NULL
-                                   AND s.dt2_sec >= 5.0
-                                   AND s.prev2_out_oct > 0
-                                   AND s.out_octets >= s.prev2_out_oct
-                                   AND s.out_bps > 10000000.0
-                                   AND s.out_bps > GREATEST(
-                                       ((s.out_octets::double precision - s.prev2_out_oct::double precision) * 8.0 / GREATEST(s.dt2_sec, 5.0)) * 4.0,
-                                       1000000.0
-                                   )
-                               )
-                           ) AS bad_out
-                    FROM scored s
+            if marker_exists and not force_refresh:
+                return {"repaired_rows": 0, "repaired_devices": {}}
+
+            acquired = bool(await conn.fetchval("SELECT pg_try_advisory_lock($1)", lock_id))
+            if not acquired:
+                return {"repaired_rows": 0, "repaired_devices": {}}
+            try:
+                marker_exists = bool(
+                    await conn.fetchval(
+                        "SELECT 1 FROM app_settings WHERE key = 'snmp_spike_cleanup_v2'"
+                    )
                 )
-                UPDATE snmp_metrics_raw t
-                SET in_bps = CASE WHEN f.bad_in THEN 0 ELSE t.in_bps END,
-                    out_bps = CASE WHEN f.bad_out THEN 0 ELSE t.out_bps END
-                FROM flagged f
-                WHERE t.time = f.time
-                  AND t.device_ip = f.device_ip
-                  AND t.if_index = f.if_index
-                  AND (f.bad_in OR f.bad_out)
-                RETURNING t.device_ip
-                """
-            )
-            for row in repaired_rows:
-                dip = str(row["device_ip"])
-                repaired_by_device[dip] = repaired_by_device.get(dip, 0) + 1
-            updated_rows = len(repaired_rows)
+                if marker_exists and not force_refresh:
+                    return {"repaired_rows": 0, "repaired_devices": {}}
 
-            if updated_rows > 0:
-                logger.info(
-                    "Repaired %d implausible SNMP spike row(s) across %d device(s): %s",
-                    updated_rows,
-                    len(repaired_by_device),
-                    repaired_by_device,
-                )
-
-            if updated_rows > 0 or not marker_exists or force_refresh:
-                for view_name in ("snmp_metrics_hourly", "snmp_metrics_daily"):
-                    try:
-                        await conn.execute(
-                            f"CALL refresh_continuous_aggregate('{view_name}', NOW() - INTERVAL '7 days', NOW())"
-                        )
-                    except Exception as exc:
-                        logger.debug("Skipping refresh of %s during spike cleanup: %s", view_name, exc)
-
-                await conn.execute(
+                repaired_rows = await conn.fetch(
                     """
-                    INSERT INTO app_settings (key, value)
-                    VALUES ('snmp_spike_cleanup_v2', $1::jsonb)
-                    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
-                    """,
-                    json.dumps({"repaired_rows": updated_rows, "repaired_devices": repaired_by_device}),
+                    WITH if_caps AS (
+                        SELECT device_ip,
+                               if_index,
+                               COALESCE(MAX(NULLIF(if_speed_bps, 0)), 0) AS known_if_speed
+                        FROM snmp_metrics_raw
+                        WHERE time > NOW() - INTERVAL '7 days'
+                        GROUP BY device_ip, if_index
+                    ),
+                    dev_caps AS (
+                        SELECT m.device_ip,
+                               COALESCE(MAX(NULLIF(m.if_speed_bps, 0)), 0) AS known_dev_speed,
+                               COALESCE(
+                                   BOOL_OR(
+                                       d.device_category ILIKE '%ups%'
+                                       OR d.device_category ILIKE '%printer%'
+                                       OR (d.extended_metrics ? 'ups_telemetry')
+                                   ),
+                                   FALSE
+                               ) AS is_low_bw
+                        FROM snmp_metrics_raw m
+                        LEFT JOIN snmp_devices d ON d.device_ip = m.device_ip
+                        WHERE m.time > NOW() - INTERVAL '7 days'
+                        GROUP BY m.device_ip
+                    ),
+                    windowed AS (
+                        SELECT time,
+                               device_ip,
+                               if_index,
+                               if_speed_bps,
+                               in_octets,
+                               out_octets,
+                               in_bps,
+                               out_bps,
+                               sys_uptime,
+                               LAG(time) OVER (PARTITION BY device_ip, if_index ORDER BY time ASC) AS prev_time,
+                               LAG(time, 2) OVER (PARTITION BY device_ip, if_index ORDER BY time ASC) AS prev2_time,
+                               LAG(in_octets) OVER (PARTITION BY device_ip, if_index ORDER BY time ASC) AS prev_in_oct,
+                               LAG(in_octets, 2) OVER (PARTITION BY device_ip, if_index ORDER BY time ASC) AS prev2_in_oct,
+                               LAG(out_octets) OVER (PARTITION BY device_ip, if_index ORDER BY time ASC) AS prev_out_oct,
+                               LAG(out_octets, 2) OVER (PARTITION BY device_ip, if_index ORDER BY time ASC) AS prev2_out_oct,
+                               LAG(sys_uptime) OVER (PARTITION BY device_ip, if_index ORDER BY time ASC) AS prev_uptime,
+                               MAX(in_octets) OVER (
+                                   PARTITION BY device_ip, if_index
+                                   ORDER BY time ASC
+                                   ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                               ) AS prior_max_in_oct,
+                               MAX(out_octets) OVER (
+                                   PARTITION BY device_ip, if_index
+                                   ORDER BY time ASC
+                                   ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                               ) AS prior_max_out_oct
+                        FROM snmp_metrics_raw
+                        WHERE time > NOW() - INTERVAL '7 days'
+                    ),
+                    scored AS (
+                        SELECT r.*,
+                               CASE
+                                   WHEN COALESCE(NULLIF(r.if_speed_bps, 0), NULLIF(ic.known_if_speed, 0), NULLIF(dc.known_dev_speed, 0), 0) > 0
+                                       THEN LEAST(
+                                           COALESCE(NULLIF(r.if_speed_bps, 0), NULLIF(ic.known_if_speed, 0), NULLIF(dc.known_dev_speed, 0), 0)::double precision * 1.15,
+                                           40000000000.0
+                                       )
+                                   WHEN dc.is_low_bw THEN 115000000.0
+                                   ELSE 10000000000.0
+                               END AS row_cap_bps,
+                               COALESCE(EXTRACT(EPOCH FROM (r.time - r.prev_time)), 0.0) AS dt_sec,
+                               COALESCE(EXTRACT(EPOCH FROM (r.time - r.prev2_time)), 0.0) AS dt2_sec
+                        FROM windowed r
+                        JOIN if_caps ic ON ic.device_ip = r.device_ip AND ic.if_index = r.if_index
+                        JOIN dev_caps dc ON dc.device_ip = r.device_ip
+                        WHERE r.time > NOW() - INTERVAL '6 days'
+                    ),
+                    flagged AS (
+                        SELECT s.time,
+                               s.device_ip,
+                               s.if_index,
+                               (
+                                   s.in_bps > s.row_cap_bps
+                                   OR (s.prev_in_oct IS NULL AND s.in_bps > 0)
+                                   OR (s.prev_in_oct = 0 AND s.in_bps > 0 AND (COALESCE(s.prior_max_in_oct, 0) > 0 OR s.in_bps > 5000000.0))
+                                   OR (s.prev_in_oct IS NOT NULL AND s.in_octets <= s.prev_in_oct AND s.in_bps > 0)
+                                   OR (COALESCE(s.prev_uptime, 0) > 0 AND COALESCE(s.sys_uptime, 0) > 0 AND s.sys_uptime < s.prev_uptime AND s.in_bps > 0)
+                                   OR (
+                                       s.dt_sec >= 5.0
+                                       AND s.prev_in_oct > 0
+                                       AND s.in_octets > s.prev_in_oct
+                                       AND s.in_bps > 1000000.0
+                                       AND s.in_bps > GREATEST(
+                                           ((s.in_octets::double precision - s.prev_in_oct::double precision) * 8.0 / GREATEST(s.dt_sec, 5.0)) * 3.0,
+                                           1000000.0
+                                       )
+                                   )
+                                   OR (
+                                       s.dt_sec > 0.0
+                                       AND s.dt_sec < 5.0
+                                       AND s.prev2_time IS NOT NULL
+                                       AND s.dt2_sec >= 5.0
+                                       AND s.prev2_in_oct > 0
+                                       AND s.in_octets >= s.prev2_in_oct
+                                       AND s.in_bps > 10000000.0
+                                       AND s.in_bps > GREATEST(
+                                           ((s.in_octets::double precision - s.prev2_in_oct::double precision) * 8.0 / GREATEST(s.dt2_sec, 5.0)) * 4.0,
+                                           1000000.0
+                                       )
+                                   )
+                               ) AS bad_in,
+                               (
+                                   s.out_bps > s.row_cap_bps
+                                   OR (s.prev_out_oct IS NULL AND s.out_bps > 0)
+                                   OR (s.prev_out_oct = 0 AND s.out_bps > 0 AND (COALESCE(s.prior_max_out_oct, 0) > 0 OR s.out_bps > 5000000.0))
+                                   OR (s.prev_out_oct IS NOT NULL AND s.out_octets <= s.prev_out_oct AND s.out_bps > 0)
+                                   OR (COALESCE(s.prev_uptime, 0) > 0 AND COALESCE(s.sys_uptime, 0) > 0 AND s.sys_uptime < s.prev_uptime AND s.out_bps > 0)
+                                   OR (
+                                       s.dt_sec >= 5.0
+                                       AND s.prev_out_oct > 0
+                                       AND s.out_octets > s.prev_out_oct
+                                       AND s.out_bps > 1000000.0
+                                       AND s.out_bps > GREATEST(
+                                           ((s.out_octets::double precision - s.prev_out_oct::double precision) * 8.0 / GREATEST(s.dt_sec, 5.0)) * 3.0,
+                                           1000000.0
+                                       )
+                                   )
+                                   OR (
+                                       s.dt_sec > 0.0
+                                       AND s.dt_sec < 5.0
+                                       AND s.prev2_time IS NOT NULL
+                                       AND s.dt2_sec >= 5.0
+                                       AND s.prev2_out_oct > 0
+                                       AND s.out_octets >= s.prev2_out_oct
+                                       AND s.out_bps > 10000000.0
+                                       AND s.out_bps > GREATEST(
+                                           ((s.out_octets::double precision - s.prev2_out_oct::double precision) * 8.0 / GREATEST(s.dt2_sec, 5.0)) * 4.0,
+                                           1000000.0
+                                       )
+                                   )
+                               ) AS bad_out
+                        FROM scored s
+                    )
+                    UPDATE snmp_metrics_raw t
+                    SET in_bps = CASE WHEN f.bad_in THEN 0 ELSE t.in_bps END,
+                        out_bps = CASE WHEN f.bad_out THEN 0 ELSE t.out_bps END
+                    FROM flagged f
+                    WHERE t.time = f.time
+                      AND t.device_ip = f.device_ip
+                      AND t.if_index = f.if_index
+                      AND (f.bad_in OR f.bad_out)
+                    RETURNING t.device_ip
+                    """
                 )
+                for row in repaired_rows:
+                    dip = str(row["device_ip"])
+                    repaired_by_device[dip] = repaired_by_device.get(dip, 0) + 1
+                updated_rows = len(repaired_rows)
+
+                if updated_rows > 0:
+                    logger.info(
+                        "Repaired %d implausible SNMP spike row(s) across %d device(s): %s",
+                        updated_rows,
+                        len(repaired_by_device),
+                        repaired_by_device,
+                    )
+
+                if updated_rows > 0 or not marker_exists or force_refresh:
+                    for view_name in ("snmp_metrics_hourly", "snmp_metrics_daily"):
+                        try:
+                            await conn.execute(
+                                f"CALL refresh_continuous_aggregate('{view_name}', NOW() - INTERVAL '7 days', NOW())"
+                            )
+                        except Exception as exc:
+                            logger.debug("Skipping refresh of %s during spike cleanup: %s", view_name, exc)
+
+                    await conn.execute(
+                        """
+                        INSERT INTO app_settings (key, value)
+                        VALUES ('snmp_spike_cleanup_v2', $1::jsonb)
+                        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+                        """,
+                        json.dumps({"repaired_rows": updated_rows, "repaired_devices": repaired_by_device}),
+                    )
+            finally:
+                try:
+                    await conn.execute("SELECT pg_advisory_unlock($1)", lock_id)
+                except Exception:
+                    pass
     except Exception as exc:
         logger.warning("SNMP spike cleanup skipped: %s", exc)
     return {"repaired_rows": updated_rows, "repaired_devices": repaired_by_device}

@@ -5558,22 +5558,43 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     fetchConfig();
-    fetchMibs();
     fetchOverview();
     fetchAllDevices();
-    fetchInterfaces();
-    fetchSnmpTelemetry(snmpTelemetryRange);
-    fetchScanner();
-    fetchLogs();
     fetchUpdateStatus(false);
-    fetchServerInfo(false);
 
+    const updateTimer = setInterval(() => {
+      fetchUpdateStatus(true);
+    }, 120000);
+
+    return () => {
+      clearInterval(updateTimer);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === "snmp") {
+      fetchInterfaces();
+      fetchSnmpTelemetry(snmpTelemetryRangeRef.current);
+    } else if (activeTab === "targets") {
+      fetchMibs();
+    }
+  }, [activeTab]);
+
+  useEffect(() => {
+    if (activeTab === "syslog") {
+      fetchLogs();
+    }
+  }, [activeTab, logSeverity, logSourceIp, logSearch]);
+
+  useEffect(() => {
     const interval = setInterval(() => {
-      fetchOverview();
-      if (activeTab === "pulse" && overviewGraphMode !== "live") {
-        fetchOverviewTraffic(overviewGraphMode, false);
-      }
-      if (activeTab === "devices") {
+      if (activeTab === "pulse") {
+        fetchOverview();
+        fetchAllDevices();
+        if (overviewGraphMode !== "live") {
+          fetchOverviewTraffic(overviewGraphMode, false);
+        }
+      } else if (activeTab === "devices") {
         fetchAllDevices();
         if (selectedDeviceRef) {
           fetchDeviceDetail(selectedDeviceRef);
@@ -5586,25 +5607,19 @@ export const App: React.FC = () => {
             );
           }
         }
-      }
-      if (activeTab === "snmp") {
+      } else if (activeTab === "snmp") {
         fetchInterfaces();
         fetchSnmpTelemetry(snmpTelemetryRange);
-      }
-      if (activeTab === "syslog") fetchLogs();
-      if (activeTab === "settings") {
+      } else if (activeTab === "syslog") {
+        fetchLogs();
+      } else if (activeTab === "settings") {
         fetchServerInfo(false);
         fetchScanner();
       }
     }, 10000);
 
-    const updateTimer = setInterval(() => {
-      fetchUpdateStatus(true);
-    }, 120000);
-
     return () => {
       clearInterval(interval);
-      clearInterval(updateTimer);
     };
   }, [
     activeTab,
