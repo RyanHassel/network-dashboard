@@ -1633,7 +1633,7 @@ def _normalize_overview_graph_settings(raw: Any) -> Dict[str, Any]:
         for entry in raw_sels:
             if not isinstance(entry, dict):
                 continue
-            ip = str(entry.get("device_ip") or "").strip()
+            ip = str(entry.get("device_ip") or "").strip().split("/", 1)[0].strip()
             if not ip:
                 continue
             raw_idxs = entry.get("if_indices")
@@ -1684,9 +1684,10 @@ async def _describe_overview_graph_source(
         sel_ips = [s["device_ip"] for s in selections if s.get("device_ip")]
         host_rows = await conn.fetch(
             """
-            SELECT ip_address AS ip, COALESCE(NULLIF(hostname, ''), ip_address) AS name
+            SELECT host(ip_address) AS ip,
+                   COALESCE(NULLIF(hostname, ''), host(ip_address)) AS name
             FROM discovered_hosts
-            WHERE ip_address = ANY($1::text[])
+            WHERE host(ip_address) = ANY($1::text[])
             """,
             sel_ips,
         )
@@ -1875,7 +1876,7 @@ async def get_overview_graph_options() -> Dict[str, Any]:
     async with pool.acquire() as conn:
         host_rows = await conn.fetch(
             """
-            SELECT ip_address, hostname, vendor, is_online, subnet_cidr
+            SELECT host(ip_address) AS ip_address, hostname, vendor, is_online, subnet_cidr
             FROM discovered_hosts
             """
         )
@@ -2069,6 +2070,8 @@ async def save_overview_graph_settings(
             """,
             json.dumps(normalized),
         )
+        has_gw = bool(await conn.fetchval("SELECT 1 FROM unifi_gateway_metrics LIMIT 1"))
+        overview_graph_source = await _describe_overview_graph_source(conn, normalized, has_gw)
 
     if redis_client:
         try:
@@ -2076,7 +2079,9 @@ async def save_overview_graph_settings(
         except Exception:
             pass
     await _notify_worker("live_reload")
-    return await get_all_config()
+    cfg = await get_all_config()
+    cfg["overview_graph_source"] = overview_graph_source
+    return cfg
 
 
 @app.put("/api/config/isp")

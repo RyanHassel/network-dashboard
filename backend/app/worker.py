@@ -362,7 +362,7 @@ async def live_traffic_loop(
             for entry in raw_sels:
                 if not isinstance(entry, dict):
                     continue
-                ip = str(entry.get("device_ip") or "").strip()
+                ip = str(entry.get("device_ip") or "").strip().split("/", 1)[0].strip()
                 if not ip:
                     continue
                 raw_idxs = entry.get("if_indices")

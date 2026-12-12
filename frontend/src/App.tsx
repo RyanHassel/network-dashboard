@@ -413,6 +413,7 @@ interface AllConfigPayload {
   };
   isp_settings?: ISPSettings;
   overview_graph_settings?: OverviewGraphSettings;
+  overview_graph_source?: OverviewGraphSourceMeta;
   snmp_profiles: SNMPProfile[];
   snmp_targets: SNMPTargetConfig[];
   icmp_targets?: ICMPTargetConfig[];
@@ -3541,6 +3542,10 @@ export const App: React.FC = () => {
   >({});
   const [interfaceSearchByIp, setInterfaceSearchByIp] = useState<Record<string, string>>({});
   const [savingOverviewGraph, setSavingOverviewGraph] = useState(false);
+  const [overviewGraphFeedback, setOverviewGraphFeedback] = useState<{
+    type: "ok" | "err";
+    text: string;
+  } | null>(null);
 
   // Onboarding Wizard Draft Inputs
   const [obSubnetInput, setObSubnetInput] = useState("10.1.3.0/24");
@@ -4154,8 +4159,11 @@ export const App: React.FC = () => {
   };
 
   const handleSaveOverviewGraphSettings = async () => {
+    setOverviewGraphFeedback(null);
     if (overviewGraphModeInput === "custom" && overviewGraphSelectionsInput.length === 0) {
-      flashFeedback("err", "Select at least one device when using Custom mode.");
+      const msg = "Select at least one device when using Custom mode.";
+      setOverviewGraphFeedback({ type: "err", text: msg });
+      flashFeedback("err", msg);
       return;
     }
     setSavingOverviewGraph(true);
@@ -4175,18 +4183,33 @@ export const App: React.FC = () => {
           setOverviewGraphModeInput(updated.overview_graph_settings.mode);
           setOverviewGraphSelectionsInput(updated.overview_graph_settings.selections);
         }
+        if (updated.overview_graph_source) {
+          setOverview((prev) =>
+            prev
+              ? { ...prev, overview_graph_source: updated.overview_graph_source }
+              : prev,
+          );
+        }
         setLiveTrafficSeries([]);
         fetchOverview();
         if (overviewGraphMode !== "live") {
           fetchOverviewTraffic(overviewGraphMode, true);
         }
-        flashFeedback("ok", "Overview Dashboard graph source saved.");
+        const okMsg = updated.overview_graph_source?.summary
+          ? `Overview Dashboard graph source saved (${updated.overview_graph_source.summary}).`
+          : "Overview Dashboard graph source saved.";
+        setOverviewGraphFeedback({ type: "ok", text: okMsg });
+        flashFeedback("ok", okMsg);
       } else {
         const errBody = await r.json().catch(() => null);
-        flashFeedback("err", errBody?.detail || "Failed to save Overview graph source.");
+        const errMsg = errBody?.detail || `Failed to save Overview graph source (HTTP ${r.status}).`;
+        setOverviewGraphFeedback({ type: "err", text: errMsg });
+        flashFeedback("err", errMsg);
       }
     } catch {
-      flashFeedback("err", "Network error saving Overview graph source.");
+      const netMsg = "Network error saving Overview graph source.";
+      setOverviewGraphFeedback({ type: "err", text: netMsg });
+      flashFeedback("err", netMsg);
     } finally {
       setSavingOverviewGraph(false);
     }
@@ -15727,6 +15750,25 @@ export const App: React.FC = () => {
                       });
                     })()}
                   </div>
+                </div>
+              )}
+
+              {overviewGraphFeedback && (
+                <div
+                  className={`mt-4 flex items-center justify-between rounded-lg border px-3 py-2 text-xs ${
+                    overviewGraphFeedback.type === "ok"
+                      ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                      : "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                  }`}
+                >
+                  <span>{overviewGraphFeedback.text}</span>
+                  <button
+                    type="button"
+                    onClick={() => setOverviewGraphFeedback(null)}
+                    aria-label="Dismiss save status"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
                 </div>
               )}
 
