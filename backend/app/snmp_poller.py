@@ -19,21 +19,33 @@ logger = logging.getLogger("netdash.snmp")
 # Standard MIB-II / IF-MIB OIDs
 OID_IF_DESCR = "1.3.6.1.2.1.2.2.1.2"
 OID_IF_TYPE = "1.3.6.1.2.1.2.2.1.3"
+OID_IF_MTU = "1.3.6.1.2.1.2.2.1.4"
 OID_IF_SPEED = "1.3.6.1.2.1.2.2.1.5"
 OID_IF_PHYS_ADDR = "1.3.6.1.2.1.2.2.1.6"
+OID_IF_ADMIN_STATUS = "1.3.6.1.2.1.2.2.1.7"
 OID_IF_OPER_STATUS = "1.3.6.1.2.1.2.2.1.8"
+OID_IF_LAST_CHANGE = "1.3.6.1.2.1.2.2.1.9"
 OID_IF_IN_OCTETS = "1.3.6.1.2.1.2.2.1.10"
+OID_IF_IN_UCAST_PKTS = "1.3.6.1.2.1.2.2.1.11"
 OID_IF_IN_DISCARDS = "1.3.6.1.2.1.2.2.1.13"
 OID_IF_IN_ERRORS = "1.3.6.1.2.1.2.2.1.14"
 OID_IF_OUT_OCTETS = "1.3.6.1.2.1.2.2.1.16"
+OID_IF_OUT_UCAST_PKTS = "1.3.6.1.2.1.2.2.1.17"
 OID_IF_OUT_DISCARDS = "1.3.6.1.2.1.2.2.1.19"
 OID_IF_OUT_ERRORS = "1.3.6.1.2.1.2.2.1.20"
+OID_DOT3_DUPLEX = "1.3.6.1.2.1.10.7.2.1.19"
 OID_IP_ADDR_TABLE = "1.3.6.1.2.1.4.20.1"
 OID_BRIDGE_MAC = "1.3.6.1.2.1.17.1.1.0"
 
 OID_IF_NAME = "1.3.6.1.2.1.31.1.1.1.1"
 OID_IF_HC_IN_OCTETS = "1.3.6.1.2.1.31.1.1.1.6"
+OID_IF_HC_IN_UCAST_PKTS = "1.3.6.1.2.1.31.1.1.1.7"
+OID_IF_HC_IN_MCAST_PKTS = "1.3.6.1.2.1.31.1.1.1.8"
+OID_IF_HC_IN_BCAST_PKTS = "1.3.6.1.2.1.31.1.1.1.9"
 OID_IF_HC_OUT_OCTETS = "1.3.6.1.2.1.31.1.1.1.10"
+OID_IF_HC_OUT_UCAST_PKTS = "1.3.6.1.2.1.31.1.1.1.11"
+OID_IF_HC_OUT_MCAST_PKTS = "1.3.6.1.2.1.31.1.1.1.12"
+OID_IF_HC_OUT_BCAST_PKTS = "1.3.6.1.2.1.31.1.1.1.13"
 OID_IF_HIGH_SPEED = "1.3.6.1.2.1.31.1.1.1.15"
 OID_IF_ALIAS = "1.3.6.1.2.1.31.1.1.1.18"
 
@@ -97,6 +109,32 @@ def _is_loopback_interface(name: str, descr: str = "") -> bool:
         if s in ("lo", "lo0", "loopback", "loopback0", "null0") or s.startswith("lo0") or "loopback" in s:
             return True
     return False
+
+
+_IF_TYPE_LABELS: Dict[int, str] = {
+    1: "Other",
+    6: "Ethernet",
+    24: "Loopback",
+    32: "Frame Relay",
+    53: "Virtual / VLAN",
+    62: "Fast Ethernet",
+    69: "Fast Ethernet FX",
+    71: "IEEE 802.11 Wireless",
+    117: "Gigabit Ethernet",
+    131: "Tunnel",
+    135: "Layer 2 VLAN",
+    136: "Layer 3 IP VLAN",
+    161: "Link Aggregation (LAG)",
+    209: "Bridge",
+    258: "VMware Virtual NIC",
+}
+
+
+def _if_type_label(if_type: int) -> str:
+    """Returns a readable interface media/protocol label for an IANA ifType number."""
+    if if_type <= 0:
+        return "Unknown"
+    return _IF_TYPE_LABELS.get(if_type, f"Type #{if_type}")
 
 
 def _compute_safe_rate_bps(
@@ -3364,13 +3402,23 @@ class SNMPPoller:
             if_names,
             if_descrs,
             if_types,
+            if_mtus,
             if_aliases,
             if_speeds,
             if_speed32,
             if_phys,
+            if_admin,
             if_oper,
+            if_last_chg,
+            if_duplex,
             (hc_in, in_oct_ts),
             (hc_out, out_oct_ts),
+            (hc_in_ucast, in_pkt_ts),
+            (hc_out_ucast, out_pkt_ts),
+            hc_in_mcast,
+            hc_in_bcast,
+            hc_out_mcast,
+            hc_out_bcast,
             in_errs,
             out_errs,
             in_disc,
@@ -3382,13 +3430,23 @@ class SNMPPoller:
             self._snmp_walk_oid(target, port, auth_args, OID_IF_NAME, sem=dev_sem, stats=poll_stats),
             self._snmp_walk_oid(target, port, auth_args, OID_IF_DESCR, sem=dev_sem, stats=poll_stats),
             self._snmp_walk_oid(target, port, auth_args, OID_IF_TYPE, sem=dev_sem, stats=poll_stats),
+            self._snmp_walk_oid(target, port, auth_args, OID_IF_MTU, sem=dev_sem, stats=poll_stats),
             self._snmp_walk_oid(target, port, auth_args, OID_IF_ALIAS, sem=dev_sem, stats=poll_stats),
             self._snmp_walk_oid(target, port, auth_args, OID_IF_HIGH_SPEED, sem=dev_sem, stats=poll_stats),
             self._snmp_walk_oid(target, port, auth_args, OID_IF_SPEED, sem=dev_sem, stats=poll_stats),
             self._snmp_walk_oid(target, port, auth_args, OID_IF_PHYS_ADDR, sem=dev_sem, stats=poll_stats),
+            self._snmp_walk_oid(target, port, auth_args, OID_IF_ADMIN_STATUS, sem=dev_sem, stats=poll_stats),
             self._snmp_walk_oid(target, port, auth_args, OID_IF_OPER_STATUS, sem=dev_sem, stats=poll_stats),
+            self._snmp_walk_oid(target, port, auth_args, OID_IF_LAST_CHANGE, sem=dev_sem, stats=poll_stats),
+            self._snmp_walk_oid(target, port, auth_args, OID_DOT3_DUPLEX, sem=dev_sem, stats=poll_stats),
             _timed_walk(OID_IF_HC_IN_OCTETS),
             _timed_walk(OID_IF_HC_OUT_OCTETS),
+            _timed_walk(OID_IF_HC_IN_UCAST_PKTS),
+            _timed_walk(OID_IF_HC_OUT_UCAST_PKTS),
+            self._snmp_walk_oid(target, port, auth_args, OID_IF_HC_IN_MCAST_PKTS, sem=dev_sem, stats=poll_stats),
+            self._snmp_walk_oid(target, port, auth_args, OID_IF_HC_IN_BCAST_PKTS, sem=dev_sem, stats=poll_stats),
+            self._snmp_walk_oid(target, port, auth_args, OID_IF_HC_OUT_MCAST_PKTS, sem=dev_sem, stats=poll_stats),
+            self._snmp_walk_oid(target, port, auth_args, OID_IF_HC_OUT_BCAST_PKTS, sem=dev_sem, stats=poll_stats),
             self._snmp_walk_oid(target, port, auth_args, OID_IF_IN_ERRORS, sem=dev_sem, stats=poll_stats),
             self._snmp_walk_oid(target, port, auth_args, OID_IF_OUT_ERRORS, sem=dev_sem, stats=poll_stats),
             self._snmp_walk_oid(target, port, auth_args, OID_IF_IN_DISCARDS, sem=dev_sem, stats=poll_stats),
@@ -3422,6 +3480,15 @@ class SNMPPoller:
             )
             if hc_in or hc_out:
                 used_counter_bits = 32
+
+        used_pkt_bits = 64
+        if not hc_in_ucast and not hc_out_ucast:
+            (hc_in_ucast, in_pkt_ts), (hc_out_ucast, out_pkt_ts) = await asyncio.gather(
+                _timed_walk(OID_IF_IN_UCAST_PKTS),
+                _timed_walk(OID_IF_OUT_UCAST_PKTS),
+            )
+            if hc_in_ucast or hc_out_ucast:
+                used_pkt_bits = 32
 
         hr_uptime_ticks = int(enrichment.get("hr_uptime_ticks") or 0)
         ubnt_uptime_ticks = int(enrichment.get("ubnt_uptime_ticks") or 0)
@@ -3585,6 +3652,7 @@ class SNMPPoller:
         loopback_indices: Set[int] = set()
         if_meta_list: List[Dict[str, Any]] = []
         wireless_if_list: List[Dict[str, Any]] = []
+        interface_details: Dict[str, Dict[str, Any]] = {}
         for idx in all_indices:
             k = str(idx)
             name = if_names.get(k) or if_descrs.get(k) or f"if{idx}"
@@ -3594,15 +3662,43 @@ class SNMPPoller:
             if is_lb:
                 loopback_indices.add(idx)
             alias = if_aliases.get(k, "")
+            mtu_val = _to_int(if_mtus.get(k), 0)
             speed_bps = if_speed_map.get(idx, 0)
             if speed_bps > 0:
                 self._live_if_speeds[(target, idx)] = speed_bps
 
+            admin_raw = (if_admin.get(k) or "1").strip()
+            admin_num = _to_int(admin_raw, 0)
+            if admin_num in (1, 2, 3):
+                admin_status = admin_num
+            elif admin_raw.lower().startswith("down"):
+                admin_status = 2
+            elif admin_raw.lower().startswith("test"):
+                admin_status = 3
+            else:
+                admin_status = 1
+
             oper_raw = (if_oper.get(k) or "1").strip()
             oper_status = 1 if (_to_int(oper_raw, 2) == 1 or oper_raw.lower().startswith("up")) else 2
 
+            last_change_ticks = _parse_timeticks(if_last_chg.get(k))
+            duplex_raw = (if_duplex.get(k) or "").strip().lower()
+            duplex_num = _to_int(duplex_raw, 0)
+            if duplex_num == 3 or "fullduplex" in duplex_raw or duplex_raw == "full":
+                duplex_str = "full"
+            elif duplex_num == 2 or "halfduplex" in duplex_raw or duplex_raw == "half":
+                duplex_str = "half"
+            else:
+                duplex_str = "unknown"
+
             parsed_in = _parse_counter_int(hc_in.get(k)) if k in hc_in else None
             parsed_out = _parse_counter_int(hc_out.get(k)) if k in hc_out else None
+            parsed_in_ucast = _parse_counter_int(hc_in_ucast.get(k)) if k in hc_in_ucast else None
+            parsed_out_ucast = _parse_counter_int(hc_out_ucast.get(k)) if k in hc_out_ucast else None
+            parsed_in_mcast = _parse_counter_int(hc_in_mcast.get(k)) if k in hc_in_mcast else None
+            parsed_in_bcast = _parse_counter_int(hc_in_bcast.get(k)) if k in hc_in_bcast else None
+            parsed_out_mcast = _parse_counter_int(hc_out_mcast.get(k)) if k in hc_out_mcast else None
+            parsed_out_bcast = _parse_counter_int(hc_out_bcast.get(k)) if k in hc_out_bcast else None
             in_err = _to_int(in_errs.get(k), 0)
             out_err = _to_int(out_errs.get(k), 0)
             in_dsc = _to_int(in_disc.get(k), 0)
@@ -3615,6 +3711,15 @@ class SNMPPoller:
             prev_in_ts: Optional[float] = None
             prev_out_ts: Optional[float] = None
             prev_bits: Optional[int] = None
+            prev_pkt_bits: Optional[int] = None
+            prev_in_pkts: Optional[int] = None
+            prev_out_pkts: Optional[int] = None
+            prev_pkt_in_ts: Optional[float] = None
+            prev_pkt_out_ts: Optional[float] = None
+            prev_in_err: Optional[int] = None
+            prev_out_err: Optional[int] = None
+            prev_in_dsc: Optional[int] = None
+            prev_out_dsc: Optional[int] = None
             prev_uptime: int = 0
             if prev_raw:
                 try:
@@ -3631,6 +3736,24 @@ class SNMPPoller:
                         prev_out_ts = float(raw_out_ts)
                     if prev.get("counter_bits") is not None:
                         prev_bits = int(prev["counter_bits"])
+                    if prev.get("pkt_bits") is not None:
+                        prev_pkt_bits = int(prev["pkt_bits"])
+                    if prev.get("in_pkts") is not None:
+                        prev_in_pkts = int(prev["in_pkts"])
+                    if prev.get("out_pkts") is not None:
+                        prev_out_pkts = int(prev["out_pkts"])
+                    if prev.get("pkt_in_ts") is not None:
+                        prev_pkt_in_ts = float(prev["pkt_in_ts"])
+                    if prev.get("pkt_out_ts") is not None:
+                        prev_pkt_out_ts = float(prev["pkt_out_ts"])
+                    if prev.get("in_err") is not None:
+                        prev_in_err = int(prev["in_err"])
+                    if prev.get("out_err") is not None:
+                        prev_out_err = int(prev["out_err"])
+                    if prev.get("in_dsc") is not None:
+                        prev_in_dsc = int(prev["in_dsc"])
+                    if prev.get("out_dsc") is not None:
+                        prev_out_dsc = int(prev["out_dsc"])
                     prev_uptime = int(prev.get("sys_uptime") or 0)
                 except Exception:
                     prev_in = None
@@ -3638,11 +3761,22 @@ class SNMPPoller:
                     prev_in_ts = None
                     prev_out_ts = None
                     prev_bits = None
+                    prev_pkt_bits = None
+                    prev_in_pkts = None
+                    prev_out_pkts = None
+                    prev_pkt_in_ts = None
+                    prev_pkt_out_ts = None
+                    prev_in_err = None
+                    prev_out_err = None
+                    prev_in_dsc = None
+                    prev_out_dsc = None
                     prev_uptime = 0
 
             width_changed = prev_bits is not None and prev_bits != used_counter_bits
+            pkt_width_changed = prev_pkt_bits is not None and prev_pkt_bits != used_pkt_bits
             rebooted = sys_uptime > 0 and prev_uptime > 0 and sys_uptime < prev_uptime
             reset_baseline = width_changed or rebooted
+            reset_pkt_baseline = pkt_width_changed or rebooted
 
             transient_zero_in = (
                 parsed_in == 0 and not reset_baseline and prev_in is not None and prev_in > 0
@@ -3677,9 +3811,80 @@ class SNMPPoller:
                         min_dt=5.0,
                     )
 
+            in_ucast = parsed_in_ucast or 0
+            out_ucast = parsed_out_ucast or 0
+            in_mcast = parsed_in_mcast or 0
+            in_bcast = parsed_in_bcast or 0
+            out_mcast = parsed_out_mcast or 0
+            out_bcast = parsed_out_bcast or 0
+            in_non_ucast = in_mcast + in_bcast
+            out_non_ucast = out_mcast + out_bcast
+            in_total_pkts = in_ucast + in_non_ucast
+            out_total_pkts = out_ucast + out_non_ucast
+            has_in_pkts = (
+                parsed_in_ucast is not None or parsed_in_mcast is not None or parsed_in_bcast is not None
+            )
+            has_out_pkts = (
+                parsed_out_ucast is not None or parsed_out_mcast is not None or parsed_out_bcast is not None
+            )
+
+            max_pps_cap = max(
+                (float(speed_bps) / 512.0) if speed_bps > 0 else float(fallback_cap_bps) / 512.0,
+                20_000_000.0,
+            )
+            in_pps = 0.0
+            out_pps = 0.0
+            if not reset_pkt_baseline:
+                if (
+                    has_in_pkts
+                    and prev_in_pkts is not None
+                    and prev_pkt_in_ts is not None
+                    and (in_pkt_ts - prev_pkt_in_ts) >= 5.0
+                    and in_total_pkts >= prev_in_pkts
+                ):
+                    raw_in_pps = (in_total_pkts - prev_in_pkts) / (in_pkt_ts - prev_pkt_in_ts)
+                    if 0.0 <= raw_in_pps <= max_pps_cap:
+                        in_pps = round(raw_in_pps, 2)
+                if (
+                    has_out_pkts
+                    and prev_out_pkts is not None
+                    and prev_pkt_out_ts is not None
+                    and (out_pkt_ts - prev_pkt_out_ts) >= 5.0
+                    and out_total_pkts >= prev_out_pkts
+                ):
+                    raw_out_pps = (out_total_pkts - prev_out_pkts) / (out_pkt_ts - prev_pkt_out_ts)
+                    if 0.0 <= raw_out_pps <= max_pps_cap:
+                        out_pps = round(raw_out_pps, 2)
+
+            in_err_delta = (
+                max(0, in_err - prev_in_err)
+                if (not rebooted and prev_in_err is not None and in_err >= prev_in_err)
+                else 0
+            )
+            out_err_delta = (
+                max(0, out_err - prev_out_err)
+                if (not rebooted and prev_out_err is not None and out_err >= prev_out_err)
+                else 0
+            )
+            in_dsc_delta = (
+                max(0, in_dsc - prev_in_dsc)
+                if (not rebooted and prev_in_dsc is not None and in_dsc >= prev_in_dsc)
+                else 0
+            )
+            out_dsc_delta = (
+                max(0, out_dsc - prev_out_dsc)
+                if (not rebooted and prev_out_dsc is not None and out_dsc >= prev_out_dsc)
+                else 0
+            )
+
             next_state: Dict[str, Any] = {
                 "counter_bits": used_counter_bits,
+                "pkt_bits": used_pkt_bits,
                 "sys_uptime": sys_uptime,
+                "in_err": in_err,
+                "out_err": out_err,
+                "in_dsc": in_dsc,
+                "out_dsc": out_dsc,
             }
             if (
                 has_in
@@ -3713,7 +3918,39 @@ class SNMPPoller:
                 next_state["out_ts"] = prev_out_ts
                 next_state["out_oct"] = prev_out
 
-            if "in_oct" in next_state or "out_oct" in next_state:
+            if (
+                has_in_pkts
+                and not reset_pkt_baseline
+                and prev_in_pkts is not None
+                and prev_pkt_in_ts is not None
+                and (in_pkt_ts - prev_pkt_in_ts) < 5.0
+            ):
+                next_state["pkt_in_ts"] = prev_pkt_in_ts
+                next_state["in_pkts"] = prev_in_pkts
+            elif has_in_pkts:
+                next_state["pkt_in_ts"] = in_pkt_ts
+                next_state["in_pkts"] = in_total_pkts
+            elif not reset_pkt_baseline and prev_in_pkts is not None and prev_pkt_in_ts is not None:
+                next_state["pkt_in_ts"] = prev_pkt_in_ts
+                next_state["in_pkts"] = prev_in_pkts
+
+            if (
+                has_out_pkts
+                and not reset_pkt_baseline
+                and prev_out_pkts is not None
+                and prev_pkt_out_ts is not None
+                and (out_pkt_ts - prev_pkt_out_ts) < 5.0
+            ):
+                next_state["pkt_out_ts"] = prev_pkt_out_ts
+                next_state["out_pkts"] = prev_out_pkts
+            elif has_out_pkts:
+                next_state["pkt_out_ts"] = out_pkt_ts
+                next_state["out_pkts"] = out_total_pkts
+            elif not reset_pkt_baseline and prev_out_pkts is not None and prev_pkt_out_ts is not None:
+                next_state["pkt_out_ts"] = prev_pkt_out_ts
+                next_state["out_pkts"] = prev_out_pkts
+
+            if "in_oct" in next_state or "out_oct" in next_state or "in_pkts" in next_state:
                 await redis_client.set(redis_key, json.dumps(next_state), ex=600)
 
             db_in_oct = in_oct if has_in else (prev_in if prev_in is not None else 0)
@@ -3740,10 +3977,47 @@ class SNMPPoller:
                     avg_cpu,
                     mem_usage,
                     sys_uptime,
+                    in_ucast,
+                    out_ucast,
+                    in_non_ucast,
+                    out_non_ucast,
+                    in_pps,
+                    out_pps,
+                    in_err_delta,
+                    out_err_delta,
+                    in_dsc_delta,
+                    out_dsc_delta,
                 )
             )
+            if_mac = _normalize_mac(if_phys.get(k)) or ""
+            interface_details[k] = {
+                "if_index": idx,
+                "if_name": name,
+                "if_descr": descr,
+                "if_alias": alias,
+                "if_type": if_type_val,
+                "if_type_label": _if_type_label(if_type_val),
+                "mtu": mtu_val,
+                "admin_status": admin_status,
+                "oper_status": oper_status,
+                "duplex": duplex_str,
+                "mac_address": if_mac,
+                "speed_bps": speed_bps,
+                "last_change_ticks": last_change_ticks,
+                "in_ucast_pkts": in_ucast,
+                "out_ucast_pkts": out_ucast,
+                "in_mcast_pkts": in_mcast,
+                "out_mcast_pkts": out_mcast,
+                "in_bcast_pkts": in_bcast,
+                "out_bcast_pkts": out_bcast,
+                "in_pps": in_pps,
+                "out_pps": out_pps,
+                "in_errors": in_err,
+                "out_errors": out_err,
+                "in_discards": in_dsc,
+                "out_discards": out_dsc,
+            }
             if not is_lb:
-                if_mac = _normalize_mac(if_phys.get(k)) or ""
                 if_meta_row = {
                     "if_index": idx,
                     "if_name": name,
@@ -3763,6 +4037,9 @@ class SNMPPoller:
                 if_meta_list.append(if_meta_row)
                 if _is_wireless_interface(if_type_val, name, descr):
                     wireless_if_list.append(if_meta_row)
+
+        if interface_details:
+            enrichment["extended_metrics"]["interface_details"] = interface_details
 
         wireless_t, legacy_wireless = _finalize_wireless_telemetry(
             enrichment["extended_metrics"].get("wireless_telemetry"),
@@ -3849,12 +4126,18 @@ class SNMPPoller:
                         time, device_ip, hostname, if_index, if_name, if_descr, if_alias,
                         if_speed_bps, if_oper_status, in_octets, out_octets, in_bps, out_bps,
                         in_errors, out_errors, in_discards, out_discards,
-                        cpu_usage, mem_usage, sys_uptime
+                        cpu_usage, mem_usage, sys_uptime,
+                        in_ucast_pkts, out_ucast_pkts, in_non_ucast_pkts, out_non_ucast_pkts,
+                        in_pps, out_pps, in_errors_delta, out_errors_delta,
+                        in_discards_delta, out_discards_delta
                     ) VALUES (
                         NOW(), $1, $2, $3, $4, $5, $6,
                         $7, $8, $9, $10, $11, $12,
                         $13, $14, $15, $16,
-                        $17, $18, $19
+                        $17, $18, $19,
+                        $20, $21, $22, $23,
+                        $24, $25, $26, $27,
+                        $28, $29
                     )
                     """,
                     rows_to_insert,

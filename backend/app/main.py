@@ -4592,6 +4592,8 @@ async def get_device_detail(device_ref: str) -> Dict[str, Any]:
                 in_octets, out_octets,
                 {c_dev_in_z} AS in_bps,
                 {c_dev_out_z} AS out_bps,
+                COALESCE(in_pps, 0) AS in_pps,
+                COALESCE(out_pps, 0) AS out_pps,
                 in_errors, out_errors,
                 in_discards, out_discards, cpu_usage, sys_uptime, time
             FROM snmp_metrics_raw
@@ -5186,6 +5188,881 @@ async def get_device_ups_history(
         for r in rows
     ]
     return {"device_id": device_id, "device_ip": device_ip, "range": rk, "series": series}
+
+
+def _extract_trailing_port_num(name: str) -> Optional[int]:
+    m = re.search(r"(\d+)$", (name or "").strip())
+    if not m:
+        return None
+    try:
+        return int(m.group(1))
+    except ValueError:
+        return None
+
+
+@app.get("/api/devices/{device_ref}/ports/{if_index}")
+async def get_device_port_detail(
+    device_ref: str,
+    if_index: int,
+    range_key: str = Query(default="24h", alias="range"),
+) -> Dict[str, Any]:
+    """Returns full metadata, correlated neighbors/clients, and historical traffic/utilization/packet/error series for one port."""
+    if if_index <= 0:
+        raise HTTPException(status_code=400, detail="Port ifIndex must be a positive integer.")
+
+    rk = (range_key or "24h").strip().lower()
+    if rk == "1d":
+        rk = "24h"
+    if rk == "1m":
+        rk = "30d"
+    if rk not in ("1h", "6h", "24h", "7d", "30d", "1y", "all"):
+        rk = "24h"
+
+    raw_range_map = {
+        "1h": ("1 hour", None),
+        "6h": ("6 hours", None),
+        "24h": ("24 hours", None),
+        "7d": ("7 days", "15 minutes"),
+        "30d": ("30 days", "1 hour"),
+    }
+
+    pool = _get_pool()
+    async with pool.acquire() as conn:
+        device_id, device_ip = await _resolve_device_ref(conn, device_ref)
+
+        snmp_sys_row = await conn.fetchrow(
+            """
+            SELECT device_ip, sys_name, sys_descr, vendor_name, device_category,
+                   hardware_model, mac_address, sys_uptime_ticks, extended_metrics,
+                   is_reachable, last_polled
+            FROM snmp_devices
+            WHERE device_ip = $1
+            """,
+            device_ip,
+        )
+        host_row = await conn.fetchrow(
+            """
+            SELECT host(ip_address) AS ip_address, hostname, mac_address, vendor, is_online
+            FROM discovered_hosts
+            WHERE host(ip_address) = $1
+            """,
+            device_ip,
+        )
+        reg_row = await conn.fetchrow(
+            "SELECT custom_name, custom_location FROM device_registry WHERE ip_address = $1",
+            device_ip,
+        )
+        unifi_dev_row = await conn.fetchrow(
+            """
+            SELECT mac, name, model, device_type, status, poe_total_watts, poe_max_watts,
+                   port_table, last_seen
+            FROM unifi_devices
+            WHERE ip_address = $1 OR lan_ip = $1
+            """,
+            device_ip,
+        )
+
+        c_in_z = _clean_bps_sql("in_bps", coalesce_zero=True)
+        c_out_z = _clean_bps_sql("out_bps", coalesce_zero=True)
+        c_in_raw = _clean_bps_sql("in_bps")
+        c_out_raw = _clean_bps_sql("out_bps")
+        all_if_rows = await conn.fetch(
+            f"""
+            SELECT DISTINCT ON (if_index)
+                if_index, if_name, if_descr, if_alias, if_speed_bps, if_oper_status,
+                in_octets, out_octets,
+                {c_in_z} AS in_bps,
+                {c_out_z} AS out_bps,
+                COALESCE(in_ucast_pkts, 0) AS in_ucast_pkts,
+                COALESCE(out_ucast_pkts, 0) AS out_ucast_pkts,
+                COALESCE(in_non_ucast_pkts, 0) AS in_non_ucast_pkts,
+                COALESCE(out_non_ucast_pkts, 0) AS out_non_ucast_pkts,
+                COALESCE(in_pps, 0) AS in_pps,
+                COALESCE(out_pps, 0) AS out_pps,
+                in_errors, out_errors, in_discards, out_discards, sys_uptime, time
+            FROM snmp_metrics_raw
+            WHERE device_ip = $1
+            ORDER BY if_index ASC, time DESC
+            """,
+            device_ip,
+        )
+
+        ext_raw = snmp_sys_row["extended_metrics"] if snmp_sys_row else {}
+        if isinstance(ext_raw, str):
+            try:
+                ext_metrics = json.loads(ext_raw)
+            except Exception:
+                ext_metrics = {}
+        elif isinstance(ext_raw, dict):
+            ext_metrics = dict(ext_raw)
+        else:
+            ext_metrics = {}
+
+        if_details_map = ext_metrics.get("interface_details")
+        if not isinstance(if_details_map, dict):
+            if_details_map = {}
+
+        target_raw_row: Optional[Dict[str, Any]] = None
+        all_ports_summary: List[Dict[str, Any]] = []
+        for r in all_if_rows:
+            rd = dict(r)
+            idx_val = int(rd["if_index"])
+            det = if_details_map.get(str(idx_val))
+            det_dict = det if isinstance(det, dict) else {}
+            if idx_val == if_index:
+                target_raw_row = rd
+            all_ports_summary.append(
+                {
+                    "if_index": idx_val,
+                    "if_name": str(rd.get("if_name") or det_dict.get("if_name") or f"if{idx_val}"),
+                    "if_alias": str(rd.get("if_alias") or det_dict.get("if_alias") or ""),
+                    "if_descr": str(rd.get("if_descr") or det_dict.get("if_descr") or ""),
+                    "if_oper_status": int(rd.get("if_oper_status") or det_dict.get("oper_status") or 2),
+                    "if_speed_bps": int(rd.get("if_speed_bps") or det_dict.get("speed_bps") or 0),
+                    "in_bps": round(float(rd.get("in_bps") or 0.0), 1),
+                    "out_bps": round(float(rd.get("out_bps") or 0.0), 1),
+                }
+            )
+
+        target_det_raw = if_details_map.get(str(if_index))
+        target_det = dict(target_det_raw) if isinstance(target_det_raw, dict) else {}
+
+        if target_raw_row is None and not target_det:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Port #{if_index} was not found on device {device_ip}.",
+            )
+
+        # Ensure summary list includes port if only present in interface_details
+        if target_raw_row is None and target_det:
+            all_ports_summary.append(
+                {
+                    "if_index": if_index,
+                    "if_name": str(target_det.get("if_name") or f"if{if_index}"),
+                    "if_alias": str(target_det.get("if_alias") or ""),
+                    "if_descr": str(target_det.get("if_descr") or ""),
+                    "if_oper_status": int(target_det.get("oper_status") or 2),
+                    "if_speed_bps": int(target_det.get("speed_bps") or 0),
+                    "in_bps": 0.0,
+                    "out_bps": 0.0,
+                }
+            )
+            all_ports_summary.sort(key=lambda item: item["if_index"])
+
+        port_name = str(
+            (target_raw_row or {}).get("if_name")
+            or target_det.get("if_name")
+            or f"if{if_index}"
+        )
+        port_descr = str(
+            (target_raw_row or {}).get("if_descr")
+            or target_det.get("if_descr")
+            or port_name
+        )
+        port_alias = str(
+            (target_raw_row or {}).get("if_alias")
+            or target_det.get("if_alias")
+            or ""
+        )
+        speed_bps = int(
+            (target_raw_row or {}).get("if_speed_bps")
+            or target_det.get("speed_bps")
+            or 0
+        )
+        in_bps_now = round(float((target_raw_row or {}).get("in_bps") or 0.0), 1)
+        out_bps_now = round(float((target_raw_row or {}).get("out_bps") or 0.0), 1)
+        in_util_now = (
+            min(100.0, round((in_bps_now / float(speed_bps)) * 100.0, 2))
+            if speed_bps > 0
+            else 0.0
+        )
+        out_util_now = (
+            min(100.0, round((out_bps_now / float(speed_bps)) * 100.0, 2))
+            if speed_bps > 0
+            else 0.0
+        )
+        sys_uptime_ticks = int(
+            (target_raw_row or {}).get("sys_uptime")
+            or (snmp_sys_row["sys_uptime_ticks"] if snmp_sys_row else 0)
+            or 0
+        )
+        last_change_ticks = int(target_det.get("last_change_ticks") or 0)
+        last_change_ago_sec: Optional[int] = None
+        if sys_uptime_ticks > 0 and last_change_ticks > 0 and sys_uptime_ticks >= last_change_ticks:
+            last_change_ago_sec = (sys_uptime_ticks - last_change_ticks) // 100
+
+        # Parse correlated LLDP neighbors, IP addresses, UniFi switch port telemetry, and clients
+        raw_ips = ext_metrics.get("ip_addresses")
+        port_ips = [
+            item
+            for item in (raw_ips if isinstance(raw_ips, list) else [])
+            if isinstance(item, dict) and int(item.get("if_index") or 0) == if_index
+        ]
+
+        port_name_low = port_name.strip().lower()
+        port_descr_low = port_descr.strip().lower()
+        trailing_num = _extract_trailing_port_num(port_name)
+        raw_lldp = ext_metrics.get("lldp_neighbors")
+        port_lldp: List[Dict[str, Any]] = []
+        for nb in (raw_lldp if isinstance(raw_lldp, list) else []):
+            if not isinstance(nb, dict):
+                continue
+            lp = str(nb.get("local_port") or "").strip()
+            lp_low = lp.lower()
+            lp_num = int(lp) if lp.isdigit() else _extract_trailing_port_num(lp)
+            if (
+                lp == str(if_index)
+                or (lp_low and lp_low in (port_name_low, port_descr_low))
+                or (trailing_num is not None and lp.isdigit() and lp_num == trailing_num)
+            ):
+                port_lldp.append(nb)
+
+        unifi_dev_dict: Optional[Dict[str, Any]] = None
+        unifi_port_dict: Optional[Dict[str, Any]] = None
+        if unifi_dev_row:
+            ud = dict(unifi_dev_row)
+            pt_raw = ud.get("port_table")
+            if isinstance(pt_raw, str):
+                try:
+                    pt_raw = json.loads(pt_raw)
+                except Exception:
+                    pt_raw = []
+            port_table_list = pt_raw if isinstance(pt_raw, list) else []
+            for p in port_table_list:
+                if not isinstance(p, dict):
+                    continue
+                p_idx = p.get("port_idx")
+                p_ifname = str(p.get("ifname") or "").strip().lower()
+                p_name = str(p.get("name") or "").strip().lower()
+                if (
+                    (p_ifname and p_ifname == port_name_low)
+                    or (p_name and p_name == port_name_low)
+                    or (p_idx is not None and int(p_idx) == if_index)
+                    or (trailing_num is not None and p_idx is not None and int(p_idx) == trailing_num)
+                ):
+                    unifi_port_dict = {
+                        "port_idx": p.get("port_idx"),
+                        "name": p.get("name"),
+                        "ifname": p.get("ifname"),
+                        "media": p.get("media"),
+                        "speed": p.get("speed"),
+                        "full_duplex": p.get("full_duplex"),
+                        "up": p.get("up"),
+                        "enable": p.get("enable"),
+                        "stp_state": p.get("stp_state"),
+                        "port_poe": p.get("port_poe"),
+                        "poe_enable": p.get("poe_enable"),
+                        "poe_mode": p.get("poe_mode"),
+                        "poe_power": p.get("poe_power"),
+                        "poe_voltage": p.get("poe_voltage"),
+                        "poe_current": p.get("poe_current"),
+                        "sfp_found": p.get("sfp_found"),
+                        "sfp_vendor": p.get("sfp_vendor"),
+                        "sfp_part": p.get("sfp_part"),
+                        "rx_bytes": p.get("rx_bytes"),
+                        "tx_bytes": p.get("tx_bytes"),
+                        "rx_errors": p.get("rx_errors"),
+                        "tx_errors": p.get("tx_errors"),
+                    }
+                    break
+            unifi_dev_dict = {
+                "mac": ud.get("mac"),
+                "name": ud.get("name"),
+                "model": ud.get("model"),
+                "last_seen": ud["last_seen"].isoformat() if ud.get("last_seen") else None,
+            }
+
+        # Find clients/hosts attached to this switch port
+        match_sw_port = (
+            int(unifi_port_dict["port_idx"])
+            if unifi_port_dict and unifi_port_dict.get("port_idx") is not None
+            else (trailing_num if trailing_num is not None and if_index > 100 else if_index)
+        )
+        sw_mac_cands = []
+        for cand in (
+            (unifi_dev_dict or {}).get("mac"),
+            snmp_sys_row["mac_address"] if snmp_sys_row else None,
+            host_row["mac_address"] if host_row else None,
+            target_det.get("mac_address"),
+        ):
+            c_str = str(cand or "").strip().lower()
+            if c_str and c_str not in sw_mac_cands:
+                sw_mac_cands.append(c_str)
+
+        clients_by_key: Dict[str, Dict[str, Any]] = {}
+        if sw_mac_cands and match_sw_port > 0:
+            u_clients = await conn.fetch(
+                """
+                SELECT mac, ip_address, hostname, oui_vendor, is_wired, vlan_id,
+                       rx_bps, tx_bps, uptime_sec, last_seen
+                FROM unifi_clients
+                WHERE LOWER(COALESCE(sw_mac, '')) = ANY($1::text[])
+                  AND sw_port = $2
+                ORDER BY hostname ASC, ip_address ASC
+                """,
+                sw_mac_cands,
+                match_sw_port,
+            )
+            for uc in u_clients:
+                ip_c = str(uc["ip_address"] or "").strip()
+                mac_c = str(uc["mac"] or "").strip()
+                k_c = ip_c or mac_c
+                if not k_c:
+                    continue
+                clients_by_key[k_c] = {
+                    "ip_address": ip_c or None,
+                    "mac_address": mac_c or None,
+                    "hostname": str(uc["hostname"] or ip_c or mac_c),
+                    "vendor": uc["oui_vendor"],
+                    "vlan_id": uc["vlan_id"],
+                    "is_online": True,
+                    "rx_bps": round(float(uc["rx_bps"] or 0.0), 1),
+                    "tx_bps": round(float(uc["tx_bps"] or 0.0), 1),
+                    "source": "unifi",
+                }
+
+            d_hosts = await conn.fetch(
+                """
+                SELECT host(ip_address) AS ip_address, mac_address, hostname, vendor,
+                       vlan_id, is_online, discovery_source
+                FROM discovered_hosts
+                WHERE LOWER(COALESCE(switch_mac, '')) = ANY($1::text[])
+                  AND switch_port = $2
+                ORDER BY ip_address ASC
+                """,
+                sw_mac_cands,
+                match_sw_port,
+            )
+            for dh in d_hosts:
+                ip_c = str(dh["ip_address"] or "").strip()
+                mac_c = str(dh["mac_address"] or "").strip()
+                k_c = ip_c or mac_c
+                if not k_c:
+                    continue
+                if k_c in clients_by_key:
+                    if not clients_by_key[k_c].get("vendor") and dh["vendor"]:
+                        clients_by_key[k_c]["vendor"] = dh["vendor"]
+                else:
+                    clients_by_key[k_c] = {
+                        "ip_address": ip_c or None,
+                        "mac_address": mac_c or None,
+                        "hostname": str(dh["hostname"] or ip_c or mac_c),
+                        "vendor": dh["vendor"],
+                        "vlan_id": dh["vlan_id"],
+                        "is_online": bool(dh["is_online"]),
+                        "rx_bps": 0.0,
+                        "tx_bps": 0.0,
+                        "source": dh["discovery_source"] or "arp",
+                    }
+
+        connected_clients = list(clients_by_key.values())
+        client_ips = [str(c["ip_address"]) for c in connected_clients if c.get("ip_address")]
+        if client_ips:
+            client_id_map = await ensure_device_ids(conn, client_ips)
+            for c in connected_clients:
+                if c.get("ip_address"):
+                    c["device_id"] = client_id_map.get(c["ip_address"])
+
+        # Query historical time series for traffic, utilization, packets, and errors/discards
+        series: List[Dict[str, Any]] = []
+        source_table = "snmp_metrics_raw"
+        has_packet_telemetry = False
+
+        lag_cte_select = f"""
+            SELECT time,
+                   COALESCE({c_in_raw}, 0.0) AS in_bps,
+                   COALESCE({c_out_raw}, 0.0) AS out_bps,
+                   COALESCE(if_speed_bps, 0) AS if_speed_bps,
+                   COALESCE(in_pps, 0.0) AS stored_in_pps,
+                   COALESCE(out_pps, 0.0) AS stored_out_pps,
+                   (COALESCE(in_ucast_pkts, 0) + COALESCE(in_non_ucast_pkts, 0)) AS curr_in_pkts,
+                   (COALESCE(out_ucast_pkts, 0) + COALESCE(out_non_ucast_pkts, 0)) AS curr_out_pkts,
+                   LAG(COALESCE(in_ucast_pkts, 0) + COALESCE(in_non_ucast_pkts, 0)) OVER (ORDER BY time ASC) AS prev_in_pkts,
+                   LAG(COALESCE(out_ucast_pkts, 0) + COALESCE(out_non_ucast_pkts, 0)) OVER (ORDER BY time ASC) AS prev_out_pkts,
+                   COALESCE(in_errors, 0) AS in_errors,
+                   COALESCE(out_errors, 0) AS out_errors,
+                   COALESCE(in_discards, 0) AS in_discards,
+                   COALESCE(out_discards, 0) AS out_discards,
+                   COALESCE(in_errors_delta, 0) AS stored_in_err_d,
+                   COALESCE(out_errors_delta, 0) AS stored_out_err_d,
+                   COALESCE(in_discards_delta, 0) AS stored_in_dsc_d,
+                   COALESCE(out_discards_delta, 0) AS stored_out_dsc_d,
+                   LAG(COALESCE(in_errors, 0)) OVER (ORDER BY time ASC) AS prev_in_err,
+                   LAG(COALESCE(out_errors, 0)) OVER (ORDER BY time ASC) AS prev_out_err,
+                   LAG(COALESCE(in_discards, 0)) OVER (ORDER BY time ASC) AS prev_in_dsc,
+                   LAG(COALESCE(out_discards, 0)) OVER (ORDER BY time ASC) AS prev_out_dsc,
+                   COALESCE(sys_uptime, 0) AS sys_uptime,
+                   LAG(COALESCE(sys_uptime, 0)) OVER (ORDER BY time ASC) AS prev_uptime,
+                   EXTRACT(EPOCH FROM (time - LAG(time) OVER (ORDER BY time ASC))) AS dt_sec
+            FROM snmp_metrics_raw
+            WHERE device_ip = $1
+              AND if_index = $2
+        """
+
+        deltas_cte_body = """
+            SELECT time,
+                   in_bps,
+                   out_bps,
+                   if_speed_bps,
+                   in_errors,
+                   out_errors,
+                   in_discards,
+                   out_discards,
+                   curr_in_pkts,
+                   curr_out_pkts,
+                   CASE
+                       WHEN prev_in_pkts IS NOT NULL AND curr_in_pkts >= prev_in_pkts
+                            AND (prev_uptime = 0 OR sys_uptime = 0 OR sys_uptime >= prev_uptime)
+                       THEN (curr_in_pkts - prev_in_pkts)
+                       ELSE 0
+                   END AS in_pkts_delta,
+                   CASE
+                       WHEN prev_out_pkts IS NOT NULL AND curr_out_pkts >= prev_out_pkts
+                            AND (prev_uptime = 0 OR sys_uptime = 0 OR sys_uptime >= prev_uptime)
+                       THEN (curr_out_pkts - prev_out_pkts)
+                       ELSE 0
+                   END AS out_pkts_delta,
+                   CASE
+                       WHEN stored_in_pps > 0 THEN stored_in_pps
+                       WHEN dt_sec >= 5.0 AND prev_in_pkts IS NOT NULL AND curr_in_pkts >= prev_in_pkts
+                            AND (prev_uptime = 0 OR sys_uptime = 0 OR sys_uptime >= prev_uptime)
+                       THEN LEAST(
+                           (curr_in_pkts - prev_in_pkts)::double precision / dt_sec,
+                           GREATEST(if_speed_bps::double precision / 512.0, 20000000.0)
+                       )
+                       ELSE 0.0
+                   END AS in_pps,
+                   CASE
+                       WHEN stored_out_pps > 0 THEN stored_out_pps
+                       WHEN dt_sec >= 5.0 AND prev_out_pkts IS NOT NULL AND curr_out_pkts >= prev_out_pkts
+                            AND (prev_uptime = 0 OR sys_uptime = 0 OR sys_uptime >= prev_uptime)
+                       THEN LEAST(
+                           (curr_out_pkts - prev_out_pkts)::double precision / dt_sec,
+                           GREATEST(if_speed_bps::double precision / 512.0, 20000000.0)
+                       )
+                       ELSE 0.0
+                   END AS out_pps,
+                   CASE
+                       WHEN stored_in_err_d > 0 THEN stored_in_err_d
+                       WHEN prev_in_err IS NOT NULL AND in_errors >= prev_in_err
+                            AND (prev_uptime = 0 OR sys_uptime = 0 OR sys_uptime >= prev_uptime)
+                       THEN (in_errors - prev_in_err)
+                       ELSE 0
+                   END AS in_errors_delta,
+                   CASE
+                       WHEN stored_out_err_d > 0 THEN stored_out_err_d
+                       WHEN prev_out_err IS NOT NULL AND out_errors >= prev_out_err
+                            AND (prev_uptime = 0 OR sys_uptime = 0 OR sys_uptime >= prev_uptime)
+                       THEN (out_errors - prev_out_err)
+                       ELSE 0
+                   END AS out_errors_delta,
+                   CASE
+                       WHEN stored_in_dsc_d > 0 THEN stored_in_dsc_d
+                       WHEN prev_in_dsc IS NOT NULL AND in_discards >= prev_in_dsc
+                            AND (prev_uptime = 0 OR sys_uptime = 0 OR sys_uptime >= prev_uptime)
+                       THEN (in_discards - prev_in_dsc)
+                       ELSE 0
+                   END AS in_discards_delta,
+                   CASE
+                       WHEN stored_out_dsc_d > 0 THEN stored_out_dsc_d
+                       WHEN prev_out_dsc IS NOT NULL AND out_discards >= prev_out_dsc
+                            AND (prev_uptime = 0 OR sys_uptime = 0 OR sys_uptime >= prev_uptime)
+                       THEN (out_discards - prev_out_dsc)
+                       ELSE 0
+                   END AS out_discards_delta
+            FROM lags
+        """
+
+        if rk in raw_range_map:
+            sql_interval, bucket_size = raw_range_map[rk]
+            if bucket_size is None:
+                rows = await conn.fetch(
+                    f"""
+                    WITH lags AS (
+                        {lag_cte_select}
+                          AND time > NOW() - INTERVAL '{sql_interval}'
+                    ),
+                    deltas AS (
+                        {deltas_cte_body}
+                    )
+                    SELECT time AS bucket,
+                           in_bps AS avg_in_bps,
+                           in_bps AS max_in_bps,
+                           out_bps AS avg_out_bps,
+                           out_bps AS max_out_bps,
+                           if_speed_bps,
+                           in_pps,
+                           out_pps,
+                           in_pkts_delta,
+                           out_pkts_delta,
+                           in_errors_delta,
+                           out_errors_delta,
+                           in_discards_delta,
+                           out_discards_delta,
+                           in_errors,
+                           out_errors,
+                           in_discards,
+                           out_discards,
+                           curr_in_pkts,
+                           curr_out_pkts
+                    FROM deltas
+                    ORDER BY time ASC
+                    """,
+                    device_ip,
+                    if_index,
+                )
+                source_table = "snmp_metrics_raw"
+            else:
+                rows = await conn.fetch(
+                    f"""
+                    WITH lags AS (
+                        {lag_cte_select}
+                          AND time > NOW() - INTERVAL '{sql_interval}'
+                    ),
+                    deltas AS (
+                        {deltas_cte_body}
+                    )
+                    SELECT time_bucket('{bucket_size}', time) AS bucket,
+                           AVG(in_bps) AS avg_in_bps,
+                           MAX(in_bps) AS max_in_bps,
+                           AVG(out_bps) AS avg_out_bps,
+                           MAX(out_bps) AS max_out_bps,
+                           MAX(if_speed_bps) AS if_speed_bps,
+                           AVG(in_pps) AS in_pps,
+                           AVG(out_pps) AS out_pps,
+                           SUM(in_pkts_delta) AS in_pkts_delta,
+                           SUM(out_pkts_delta) AS out_pkts_delta,
+                           SUM(in_errors_delta) AS in_errors_delta,
+                           SUM(out_errors_delta) AS out_errors_delta,
+                           SUM(in_discards_delta) AS in_discards_delta,
+                           SUM(out_discards_delta) AS out_discards_delta,
+                           MAX(in_errors) AS in_errors,
+                           MAX(out_errors) AS out_errors,
+                           MAX(in_discards) AS in_discards,
+                           MAX(out_discards) AS out_discards,
+                           MAX(curr_in_pkts) AS curr_in_pkts,
+                           MAX(curr_out_pkts) AS curr_out_pkts
+                    FROM deltas
+                    GROUP BY bucket
+                    ORDER BY bucket ASC
+                    """,
+                    device_ip,
+                    if_index,
+                )
+                source_table = f"snmp_metrics_raw ({bucket_size})"
+                if not rows:
+                    c_avg_in_z = _clean_bps_sql("avg_in_bps", coalesce_zero=True)
+                    c_max_in_z = _clean_bps_sql("max_in_bps", coalesce_zero=True)
+                    c_avg_out_z = _clean_bps_sql("avg_out_bps", coalesce_zero=True)
+                    c_max_out_z = _clean_bps_sql("max_out_bps", coalesce_zero=True)
+                    rows = await conn.fetch(
+                        f"""
+                        SELECT bucket,
+                               {c_avg_in_z} AS avg_in_bps,
+                               {c_max_in_z} AS max_in_bps,
+                               {c_avg_out_z} AS avg_out_bps,
+                               {c_max_out_z} AS max_out_bps,
+                               if_speed_bps,
+                               0.0 AS in_pps,
+                               0.0 AS out_pps,
+                               0 AS in_pkts_delta,
+                               0 AS out_pkts_delta,
+                               COALESCE(delta_in_errors, 0) AS in_errors_delta,
+                               COALESCE(delta_out_errors, 0) AS out_errors_delta,
+                               0 AS in_discards_delta,
+                               0 AS out_discards_delta,
+                               0 AS in_errors,
+                               0 AS out_errors,
+                               0 AS in_discards,
+                               0 AS out_discards,
+                               0 AS curr_in_pkts,
+                               0 AS curr_out_pkts
+                        FROM snmp_metrics_hourly
+                        WHERE device_ip = $1
+                          AND if_index = $2
+                          AND bucket > NOW() - INTERVAL '{sql_interval}'
+                        ORDER BY bucket ASC
+                        """,
+                        device_ip,
+                        if_index,
+                    )
+                    source_table = "snmp_metrics_hourly"
+        else:
+            c_avg_in_z = _clean_bps_sql("avg_in_bps", coalesce_zero=True)
+            c_max_in_z = _clean_bps_sql("max_in_bps", coalesce_zero=True)
+            c_avg_out_z = _clean_bps_sql("avg_out_bps", coalesce_zero=True)
+            c_max_out_z = _clean_bps_sql("max_out_bps", coalesce_zero=True)
+            where_time = "AND bucket > NOW() - INTERVAL '365 days'" if rk == "1y" else ""
+            rows = await conn.fetch(
+                f"""
+                SELECT bucket,
+                       {c_avg_in_z} AS avg_in_bps,
+                       {c_max_in_z} AS max_in_bps,
+                       {c_avg_out_z} AS avg_out_bps,
+                       {c_max_out_z} AS max_out_bps,
+                       if_speed_bps,
+                       0.0 AS in_pps,
+                       0.0 AS out_pps,
+                       0 AS in_pkts_delta,
+                       0 AS out_pkts_delta,
+                       COALESCE(delta_in_errors, 0) AS in_errors_delta,
+                       COALESCE(delta_out_errors, 0) AS out_errors_delta,
+                       0 AS in_discards_delta,
+                       0 AS out_discards_delta,
+                       0 AS in_errors,
+                       0 AS out_errors,
+                       0 AS in_discards,
+                       0 AS out_discards,
+                       0 AS curr_in_pkts,
+                       0 AS curr_out_pkts
+                FROM snmp_metrics_daily
+                WHERE device_ip = $1
+                  AND if_index = $2
+                  {where_time}
+                ORDER BY bucket ASC
+                """,
+                device_ip,
+                if_index,
+            )
+            source_table = "snmp_metrics_daily"
+
+    avg_in_list: List[float] = []
+    avg_out_list: List[float] = []
+    peak_in_bps = 0.0
+    peak_out_bps = 0.0
+    in_util_list: List[float] = []
+    out_util_list: List[float] = []
+    peak_in_util = 0.0
+    peak_out_util = 0.0
+    in_pps_list: List[float] = []
+    out_pps_list: List[float] = []
+    peak_in_pps = 0.0
+    peak_out_pps = 0.0
+    total_in_pkts_window = 0
+    total_out_pkts_window = 0
+    total_in_err_window = 0
+    total_out_err_window = 0
+    total_in_dsc_window = 0
+    total_out_dsc_window = 0
+
+    for idx_r, r in enumerate(rows):
+        avg_in = round(float(r["avg_in_bps"] or 0.0), 1)
+        max_in = round(float(r["max_in_bps"] or 0.0), 1)
+        avg_out = round(float(r["avg_out_bps"] or 0.0), 1)
+        max_out = round(float(r["max_out_bps"] or 0.0), 1)
+        row_speed = int(r["if_speed_bps"] or 0) or speed_bps
+        in_util = (
+            min(100.0, round((avg_in / float(row_speed)) * 100.0, 2))
+            if row_speed > 0
+            else 0.0
+        )
+        out_util = (
+            min(100.0, round((avg_out / float(row_speed)) * 100.0, 2))
+            if row_speed > 0
+            else 0.0
+        )
+        max_in_util = (
+            min(100.0, round((max_in / float(row_speed)) * 100.0, 2))
+            if row_speed > 0
+            else 0.0
+        )
+        max_out_util = (
+            min(100.0, round((max_out / float(row_speed)) * 100.0, 2))
+            if row_speed > 0
+            else 0.0
+        )
+        in_pps_val = round(float(r["in_pps"] or 0.0), 2)
+        out_pps_val = round(float(r["out_pps"] or 0.0), 2)
+        in_pkts_d = max(0, int(r["in_pkts_delta"] or 0))
+        out_pkts_d = max(0, int(r["out_pkts_delta"] or 0))
+        in_err_d = max(0, int(r["in_errors_delta"] or 0))
+        out_err_d = max(0, int(r["out_errors_delta"] or 0))
+        in_dsc_d = max(0, int(r["in_discards_delta"] or 0))
+        out_dsc_d = max(0, int(r["out_discards_delta"] or 0))
+        if (
+            in_pps_val > 0
+            or out_pps_val > 0
+            or int(r["curr_in_pkts"] or 0) > 0
+            or int(r["curr_out_pkts"] or 0) > 0
+        ):
+            has_packet_telemetry = True
+
+        avg_in_list.append(avg_in)
+        avg_out_list.append(avg_out)
+        peak_in_bps = max(peak_in_bps, max_in, avg_in)
+        peak_out_bps = max(peak_out_bps, max_out, avg_out)
+        in_util_list.append(in_util)
+        out_util_list.append(out_util)
+        peak_in_util = max(peak_in_util, max_in_util, in_util)
+        peak_out_util = max(peak_out_util, max_out_util, out_util)
+        in_pps_list.append(in_pps_val)
+        out_pps_list.append(out_pps_val)
+        peak_in_pps = max(peak_in_pps, in_pps_val)
+        peak_out_pps = max(peak_out_pps, out_pps_val)
+        total_in_pkts_window += in_pkts_d
+        total_out_pkts_window += out_pkts_d
+        total_in_err_window += in_err_d
+        total_out_err_window += out_err_d
+        total_in_dsc_window += in_dsc_d
+        total_out_dsc_window += out_dsc_d
+
+        series.append(
+            {
+                "time": r["bucket"].isoformat(),
+                "avg_in_bps": avg_in,
+                "max_in_bps": max_in,
+                "avg_out_bps": avg_out,
+                "max_out_bps": max_out,
+                "in_util_pct": in_util,
+                "out_util_pct": out_util,
+                "in_pps": in_pps_val,
+                "out_pps": out_pps_val,
+                "in_pkts_delta": in_pkts_d,
+                "out_pkts_delta": out_pkts_d,
+                "in_errors_delta": in_err_d,
+                "out_errors_delta": out_err_d,
+                "in_discards_delta": in_dsc_d,
+                "out_discards_delta": out_dsc_d,
+            }
+        )
+
+    # Approximate total bytes transferred during window using trapezoidal/interval integration
+    rx_bytes_window = 0
+    tx_bytes_window = 0
+    if len(rows) >= 2:
+        for i in range(1, len(rows)):
+            dt_s = max(0.0, (rows[i]["bucket"] - rows[i - 1]["bucket"]).total_seconds())
+            if dt_s > 0:
+                rx_bytes_window += int(
+                    ((float(rows[i]["avg_in_bps"] or 0.0) + float(rows[i - 1]["avg_in_bps"] or 0.0)) * 0.5 / 8.0) * dt_s
+                )
+                tx_bytes_window += int(
+                    ((float(rows[i]["avg_out_bps"] or 0.0) + float(rows[i - 1]["avg_out_bps"] or 0.0)) * 0.5 / 8.0) * dt_s
+                )
+
+    reg_dict = dict(reg_row) if reg_row else {}
+    device_name = (
+        str(reg_dict.get("custom_name") or "").strip()
+        or str((snmp_sys_row["sys_name"] if snmp_sys_row else "") or "").strip()
+        or str((host_row["hostname"] if host_row else "") or "").strip()
+        or str((unifi_dev_dict or {}).get("name") or "").strip()
+        or device_ip
+    )
+    in_ucast_now = int((target_raw_row or {}).get("in_ucast_pkts") or target_det.get("in_ucast_pkts") or 0)
+    out_ucast_now = int((target_raw_row or {}).get("out_ucast_pkts") or target_det.get("out_ucast_pkts") or 0)
+    in_mcast_now = int(target_det.get("in_mcast_pkts") or 0)
+    out_mcast_now = int(target_det.get("out_mcast_pkts") or 0)
+    in_bcast_now = int(target_det.get("in_bcast_pkts") or 0)
+    out_bcast_now = int(target_det.get("out_bcast_pkts") or 0)
+    in_non_ucast_now = int(
+        (target_raw_row or {}).get("in_non_ucast_pkts")
+        or (in_mcast_now + in_bcast_now)
+        or 0
+    )
+    out_non_ucast_now = int(
+        (target_raw_row or {}).get("out_non_ucast_pkts")
+        or (out_mcast_now + out_bcast_now)
+        or 0
+    )
+    if in_ucast_now > 0 or out_ucast_now > 0 or in_non_ucast_now > 0 or out_non_ucast_now > 0:
+        has_packet_telemetry = True
+
+    port_payload = {
+        "if_index": if_index,
+        "if_name": port_name,
+        "if_descr": port_descr,
+        "if_alias": port_alias,
+        "if_type": int(target_det.get("if_type") or 0),
+        "if_type_label": str(target_det.get("if_type_label") or "Unknown"),
+        "mtu": int(target_det.get("mtu") or 0),
+        "admin_status": int(target_det.get("admin_status") or 1),
+        "oper_status": int((target_raw_row or {}).get("if_oper_status") or target_det.get("oper_status") or 2),
+        "duplex": str(target_det.get("duplex") or ("full" if (unifi_port_dict or {}).get("full_duplex") else "unknown")),
+        "mac_address": str(target_det.get("mac_address") or ""),
+        "if_speed_bps": speed_bps,
+        "in_bps": in_bps_now,
+        "out_bps": out_bps_now,
+        "in_util_pct": in_util_now,
+        "out_util_pct": out_util_now,
+        "in_pps": round(float((target_raw_row or {}).get("in_pps") or target_det.get("in_pps") or 0.0), 2),
+        "out_pps": round(float((target_raw_row or {}).get("out_pps") or target_det.get("out_pps") or 0.0), 2),
+        "in_octets": int((target_raw_row or {}).get("in_octets") or 0),
+        "out_octets": int((target_raw_row or {}).get("out_octets") or 0),
+        "in_ucast_pkts": in_ucast_now,
+        "out_ucast_pkts": out_ucast_now,
+        "in_mcast_pkts": in_mcast_now,
+        "out_mcast_pkts": out_mcast_now,
+        "in_bcast_pkts": in_bcast_now,
+        "out_bcast_pkts": out_bcast_now,
+        "in_non_ucast_pkts": in_non_ucast_now,
+        "out_non_ucast_pkts": out_non_ucast_now,
+        "in_errors": int((target_raw_row or {}).get("in_errors") or target_det.get("in_errors") or 0),
+        "out_errors": int((target_raw_row or {}).get("out_errors") or target_det.get("out_errors") or 0),
+        "in_discards": int((target_raw_row or {}).get("in_discards") or target_det.get("in_discards") or 0),
+        "out_discards": int((target_raw_row or {}).get("out_discards") or target_det.get("out_discards") or 0),
+        "last_change_ticks": last_change_ticks,
+        "last_change_ago_sec": last_change_ago_sec,
+        "last_polled": (
+            target_raw_row["time"].isoformat()
+            if target_raw_row and target_raw_row.get("time")
+            else (
+                snmp_sys_row["last_polled"].isoformat()
+                if snmp_sys_row and snmp_sys_row.get("last_polled")
+                else None
+            )
+        ),
+    }
+
+    return {
+        "device": {
+            "device_id": device_id,
+            "ip_address": device_ip,
+            "hostname": device_name,
+            "vendor_name": (snmp_sys_row["vendor_name"] if snmp_sys_row else None)
+            or (host_row["vendor"] if host_row else None),
+            "hardware_model": (snmp_sys_row["hardware_model"] if snmp_sys_row else None)
+            or ((unifi_dev_dict or {}).get("model")),
+            "device_category": snmp_sys_row["device_category"] if snmp_sys_row else None,
+            "sys_uptime_ticks": sys_uptime_ticks,
+            "is_online": bool(
+                (snmp_sys_row and snmp_sys_row["is_reachable"])
+                or (host_row and host_row["is_online"])
+            ),
+        },
+        "port": port_payload,
+        "all_ports": all_ports_summary,
+        "ip_addresses": port_ips,
+        "lldp_neighbors": port_lldp,
+        "unifi_port": unifi_port_dict,
+        "connected_clients": connected_clients,
+        "range": rk,
+        "source_table": source_table,
+        "summary": {
+            "sample_count": len(series),
+            "has_packet_telemetry": has_packet_telemetry,
+            "avg_in_bps": round(sum(avg_in_list) / len(avg_in_list), 1) if avg_in_list else 0.0,
+            "peak_in_bps": round(peak_in_bps, 1),
+            "avg_out_bps": round(sum(avg_out_list) / len(avg_out_list), 1) if avg_out_list else 0.0,
+            "peak_out_bps": round(peak_out_bps, 1),
+            "avg_in_util_pct": round(sum(in_util_list) / len(in_util_list), 2) if in_util_list else 0.0,
+            "peak_in_util_pct": round(peak_in_util, 2),
+            "avg_out_util_pct": round(sum(out_util_list) / len(out_util_list), 2) if out_util_list else 0.0,
+            "peak_out_util_pct": round(peak_out_util, 2),
+            "avg_in_pps": round(sum(in_pps_list) / len(in_pps_list), 2) if in_pps_list else 0.0,
+            "peak_in_pps": round(peak_in_pps, 2),
+            "avg_out_pps": round(sum(out_pps_list) / len(out_pps_list), 2) if out_pps_list else 0.0,
+            "peak_out_pps": round(peak_out_pps, 2),
+            "total_in_pkts_window": total_in_pkts_window,
+            "total_out_pkts_window": total_out_pkts_window,
+            "total_in_errors_window": total_in_err_window,
+            "total_out_errors_window": total_out_err_window,
+            "total_in_discards_window": total_in_dsc_window,
+            "total_out_discards_window": total_out_dsc_window,
+            "rx_bytes_window": rx_bytes_window,
+            "tx_bytes_window": tx_bytes_window,
+        },
+        "series": series,
+    }
 
 
 @app.get("/api/devices/{device_ref}/wireless-history")

@@ -61,13 +61,14 @@ function parseAppRoute(pathname: string): {
   tab: TabKey;
   deviceRef: string | null;
   deviceSettings: boolean;
+  portIfIndex: number | null;
 } {
   const clean = (pathname || "/").replace(/\/+$/, "") || "/";
   if (clean === "/" || clean === "/overview" || clean === "/pulse") {
-    return { tab: "pulse", deviceRef: null, deviceSettings: false };
+    return { tab: "pulse", deviceRef: null, deviceSettings: false, portIfIndex: null };
   }
   if (clean === "/devices") {
-    return { tab: "devices", deviceRef: null, deviceSettings: false };
+    return { tab: "devices", deviceRef: null, deviceSettings: false, portIfIndex: null };
   }
   if (clean.startsWith("/devices/")) {
     const segs = clean
@@ -76,22 +77,35 @@ function parseAppRoute(pathname: string): {
       .map((s) => s.trim())
       .filter(Boolean);
     const rawRef = segs[0] || "";
-    const isSettings = segs[1] === "settings";
+    const isPortRoute =
+      segs[1] === "ports" && /^\d+$/.test(segs[2] || "") && Number(segs[2]) > 0;
+    const portIfIndex = isPortRoute ? Number(segs[2]) : null;
+    const isSettings = !isPortRoute && segs[1] === "settings";
     try {
       const decoded = decodeURIComponent(rawRef).trim();
-      return { tab: "devices", deviceRef: decoded || null, deviceSettings: Boolean(decoded && isSettings) };
+      return {
+        tab: "devices",
+        deviceRef: decoded || null,
+        deviceSettings: Boolean(decoded && isSettings),
+        portIfIndex: decoded ? portIfIndex : null,
+      };
     } catch {
-      return { tab: "devices", deviceRef: rawRef || null, deviceSettings: Boolean(rawRef && isSettings) };
+      return {
+        tab: "devices",
+        deviceRef: rawRef || null,
+        deviceSettings: Boolean(rawRef && isSettings),
+        portIfIndex: rawRef ? portIfIndex : null,
+      };
     }
   }
-  if (clean === "/snmp") return { tab: "snmp", deviceRef: null, deviceSettings: false };
+  if (clean === "/snmp") return { tab: "snmp", deviceRef: null, deviceSettings: false, portIfIndex: null };
   if (clean === "/scanner" || clean === "/settings/scanner") {
-    return { tab: "settings", deviceRef: null, deviceSettings: false };
+    return { tab: "settings", deviceRef: null, deviceSettings: false, portIfIndex: null };
   }
-  if (clean === "/syslog") return { tab: "syslog", deviceRef: null, deviceSettings: false };
-  if (clean === "/targets") return { tab: "targets", deviceRef: null, deviceSettings: false };
-  if (clean === "/settings") return { tab: "settings", deviceRef: null, deviceSettings: false };
-  return { tab: "pulse", deviceRef: null, deviceSettings: false };
+  if (clean === "/syslog") return { tab: "syslog", deviceRef: null, deviceSettings: false, portIfIndex: null };
+  if (clean === "/targets") return { tab: "targets", deviceRef: null, deviceSettings: false, portIfIndex: null };
+  if (clean === "/settings") return { tab: "settings", deviceRef: null, deviceSettings: false, portIfIndex: null };
+  return { tab: "pulse", deviceRef: null, deviceSettings: false, portIfIndex: null };
 }
 
 function isModifiedClick(e: React.MouseEvent): boolean {
@@ -1461,6 +1475,8 @@ interface DeviceDetailPayload {
     out_octets: number;
     in_bps: number;
     out_bps: number;
+    in_pps?: number;
+    out_pps?: number;
     in_errors: number;
     out_errors: number;
     in_discards: number;
@@ -1504,6 +1520,152 @@ interface DeviceDetailPayload {
     tx_bps: number;
   } | null;
   recent_logs: SyslogEntry[];
+}
+
+interface PortSeriesPoint {
+  time: string;
+  avg_in_bps: number;
+  max_in_bps: number;
+  avg_out_bps: number;
+  max_out_bps: number;
+  in_util_pct: number;
+  out_util_pct: number;
+  in_pps: number;
+  out_pps: number;
+  in_pkts_delta: number;
+  out_pkts_delta: number;
+  in_errors_delta: number;
+  out_errors_delta: number;
+  in_discards_delta: number;
+  out_discards_delta: number;
+}
+
+interface PortDetailPayload {
+  device: {
+    device_id: number | null;
+    ip_address: string;
+    hostname: string;
+    vendor_name?: string | null;
+    hardware_model?: string | null;
+    device_category?: string | null;
+    sys_uptime_ticks: number;
+    is_online: boolean;
+  };
+  port: {
+    if_index: number;
+    if_name: string;
+    if_descr: string;
+    if_alias: string;
+    if_type: number;
+    if_type_label: string;
+    mtu: number;
+    admin_status: number;
+    oper_status: number;
+    duplex: string;
+    mac_address: string;
+    if_speed_bps: number;
+    in_bps: number;
+    out_bps: number;
+    in_util_pct: number;
+    out_util_pct: number;
+    in_pps: number;
+    out_pps: number;
+    in_octets: number;
+    out_octets: number;
+    in_ucast_pkts: number;
+    out_ucast_pkts: number;
+    in_mcast_pkts: number;
+    out_mcast_pkts: number;
+    in_bcast_pkts: number;
+    out_bcast_pkts: number;
+    in_non_ucast_pkts: number;
+    out_non_ucast_pkts: number;
+    in_errors: number;
+    out_errors: number;
+    in_discards: number;
+    out_discards: number;
+    last_change_ticks: number;
+    last_change_ago_sec: number | null;
+    last_polled: string | null;
+  };
+  all_ports: Array<{
+    if_index: number;
+    if_name: string;
+    if_alias: string;
+    if_descr: string;
+    if_oper_status: number;
+    if_speed_bps: number;
+    in_bps: number;
+    out_bps: number;
+  }>;
+  ip_addresses: Array<{ ip: string; mask?: string; if_index?: number }>;
+  lldp_neighbors: Array<{
+    local_port: string;
+    neighbor_name: string;
+    neighbor_port: string;
+    neighbor_descr: string;
+  }>;
+  unifi_port: {
+    port_idx?: number | null;
+    name?: string | null;
+    ifname?: string | null;
+    media?: string | null;
+    speed?: number | null;
+    full_duplex?: boolean | null;
+    up?: boolean | null;
+    enable?: boolean | null;
+    stp_state?: string | null;
+    port_poe?: boolean | null;
+    poe_enable?: boolean | null;
+    poe_mode?: string | null;
+    poe_power?: number | null;
+    poe_voltage?: number | null;
+    poe_current?: number | null;
+    sfp_found?: boolean | null;
+    sfp_vendor?: string | null;
+    sfp_part?: string | null;
+    rx_bps?: number | null;
+    tx_bps?: number | null;
+  } | null;
+  connected_clients: Array<{
+    device_id?: number | null;
+    ip_address?: string | null;
+    mac_address?: string | null;
+    hostname: string;
+    vendor?: string | null;
+    vlan_id?: number | null;
+    is_online: boolean;
+    rx_bps: number;
+    tx_bps: number;
+    source: string;
+  }>;
+  range: string;
+  source_table: string;
+  summary: {
+    sample_count: number;
+    has_packet_telemetry: boolean;
+    avg_in_bps: number;
+    peak_in_bps: number;
+    avg_out_bps: number;
+    peak_out_bps: number;
+    avg_in_util_pct: number;
+    peak_in_util_pct: number;
+    avg_out_util_pct: number;
+    peak_out_util_pct: number;
+    avg_in_pps: number;
+    peak_in_pps: number;
+    avg_out_pps: number;
+    peak_out_pps: number;
+    total_in_pkts_window: number;
+    total_out_pkts_window: number;
+    total_in_errors_window: number;
+    total_out_errors_window: number;
+    total_in_discards_window: number;
+    total_out_discards_window: number;
+    rx_bytes_window: number;
+    tx_bytes_window: number;
+  };
+  series: PortSeriesPoint[];
 }
 
 interface GatewayMetrics {
@@ -1699,6 +1861,23 @@ function formatDurationCompact(sec: number | undefined | null): string {
   if (d > 0) return `${d}d ${h}h`;
   if (h > 0) return `${h}h ${m}m`;
   return `${m}m`;
+}
+
+function formatPps(pps: number | undefined | null): string {
+  const val = Number(pps || 0);
+  if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(2)} Mpps`;
+  if (val >= 1_000) return `${(val / 1_000).toFixed(2)} Kpps`;
+  if (val >= 10) return `${val.toFixed(1)} pps`;
+  if (val > 0) return `${val.toFixed(2)} pps`;
+  return "0 pps";
+}
+
+function formatCompactCount(val: number | undefined | null): string {
+  const n = Number(val || 0);
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)} B`;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)} M`;
+  if (n >= 10_000) return `${(n / 1_000).toFixed(1)} K`;
+  return Math.round(n).toLocaleString();
 }
 
 function ipv4ToSortNumber(ip: string): number {
@@ -3576,6 +3755,22 @@ export const App: React.FC = () => {
   );
   const deviceSettingsOpenRef = useRef<boolean>(deviceSettingsOpen);
   deviceSettingsOpenRef.current = deviceSettingsOpen;
+  const [selectedPortIfIndex, setSelectedPortIfIndex] = useState<number | null>(
+    initialRoute.portIfIndex,
+  );
+  const selectedPortIfIndexRef = useRef<number | null>(selectedPortIfIndex);
+  selectedPortIfIndexRef.current = selectedPortIfIndex;
+  const [portDetail, setPortDetail] = useState<PortDetailPayload | null>(null);
+  const [loadingPortDetail, setLoadingPortDetail] = useState(false);
+  const [portDetailError, setPortDetailError] = useState<string | null>(null);
+  const [portDetailRange, setPortDetailRange] = useState<string>("24h");
+  const portDetailRangeRef = useRef<string>(portDetailRange);
+  portDetailRangeRef.current = portDetailRange;
+  const portDetailReqIdRef = useRef<number>(0);
+  const [portBwScaleMode, setPortBwScaleMode] = useState<"auto" | "link">("auto");
+  const [portUtilScaleMode, setPortUtilScaleMode] = useState<"auto" | "full">("auto");
+  const [portPktMode, setPortPktMode] = useState<"pps" | "count">("pps");
+  const [portPollingNow, setPortPollingNow] = useState(false);
   const [devSetName, setDevSetName] = useState("");
   const [devSetLocation, setDevSetLocation] = useState("");
   const [devSetType, setDevSetType] = useState("auto");
@@ -4066,9 +4261,13 @@ export const App: React.FC = () => {
 
         if (data.device_id != null) {
           const canonicalRef = String(data.device_id);
-          const canonicalPath = deviceSettingsOpenRef.current
-            ? `/devices/${canonicalRef}/settings`
-            : `/devices/${canonicalRef}`;
+          const activePortIdx = selectedPortIfIndexRef.current;
+          const canonicalPath =
+            activePortIdx != null
+              ? `/devices/${canonicalRef}/ports/${activePortIdx}`
+              : deviceSettingsOpenRef.current
+                ? `/devices/${canonicalRef}/settings`
+                : `/devices/${canonicalRef}`;
           const activeRef = selectedDeviceRefRef.current;
           const activeIp = selectedDeviceDetailIpRef.current;
           const matchesActiveDevice =
@@ -4156,6 +4355,58 @@ export const App: React.FC = () => {
     }
   };
 
+  const fetchPortDetail = async (
+    deviceRef: string,
+    ifIndex: number,
+    rk = portDetailRangeRef.current,
+    showLoading = true,
+  ) => {
+    const reqId = ++portDetailReqIdRef.current;
+    if (showLoading) setLoadingPortDetail(true);
+    try {
+      const r = await fetch(
+        `/api/devices/${encodeURIComponent(deviceRef)}/ports/${ifIndex}?range=${encodeURIComponent(rk)}`,
+      );
+      if (
+        reqId !== portDetailReqIdRef.current ||
+        selectedDeviceRefRef.current !== deviceRef ||
+        selectedPortIfIndexRef.current !== ifIndex
+      ) {
+        return;
+      }
+      if (r.status === 404) {
+        setPortDetail(null);
+        setPortDetailError(`Port #${ifIndex} was not found on this device.`);
+        return;
+      }
+      if (r.ok) {
+        const data: PortDetailPayload = await r.json();
+        if (
+          reqId !== portDetailReqIdRef.current ||
+          selectedDeviceRefRef.current !== deviceRef ||
+          selectedPortIfIndexRef.current !== ifIndex
+        ) {
+          return;
+        }
+        setPortDetailError(null);
+        setPortDetail(data);
+        if (data.device?.ip_address) {
+          setSelectedDeviceDetailIp(data.device.ip_address);
+        }
+      } else {
+        setPortDetailError(`Failed to load telemetry for port #${ifIndex} (HTTP ${r.status}).`);
+      }
+    } catch {
+      if (reqId === portDetailReqIdRef.current) {
+        setPortDetailError(`Unable to load telemetry for port #${ifIndex}.`);
+      }
+    } finally {
+      if (reqId === portDetailReqIdRef.current) {
+        setLoadingPortDetail(false);
+      }
+    }
+  };
+
   const navigateToPath = (path: string, replace = false) => {
     const targetPath = (path || "/").replace(/\/+$/, "") || "/";
     if (typeof window !== "undefined" && window.location.pathname !== targetPath) {
@@ -4168,18 +4419,27 @@ export const App: React.FC = () => {
     const nextRoute = parseAppRoute(targetPath);
     selectedDeviceRefRef.current = nextRoute.deviceRef;
     deviceSettingsOpenRef.current = nextRoute.deviceSettings;
+    selectedPortIfIndexRef.current = nextRoute.portIfIndex;
     setActiveTab(nextRoute.tab);
     setSelectedDeviceRef(nextRoute.deviceRef);
     setDeviceSettingsOpen(nextRoute.deviceSettings);
+    setSelectedPortIfIndex(nextRoute.portIfIndex);
     setDeviceSettingsFeedback(null);
     setNavMenuOpen(false);
     if (!nextRoute.deviceRef) {
       deviceDetailReqIdRef.current += 1;
+      portDetailReqIdRef.current += 1;
       selectedDeviceDetailIpRef.current = null;
       lastLoadedDeviceRef.current = null;
       setSelectedDeviceDetailIp(null);
       setDeviceDetail(null);
       setDeviceDetailError(null);
+      setPortDetail(null);
+      setPortDetailError(null);
+    } else if (nextRoute.portIfIndex == null) {
+      portDetailReqIdRef.current += 1;
+      setPortDetail(null);
+      setPortDetailError(null);
     }
   };
 
@@ -4206,12 +4466,55 @@ export const App: React.FC = () => {
     setDeviceDetail(null);
     setDeviceDetailError(null);
     setDevicePollFeedback(null);
+    setPortDetail(null);
+    setPortDetailError(null);
     setDetailIfIndex(0);
     setDetailTrendRange("24h");
     setUpsHistoryRange("24h");
     setUpsHistory([]);
     setUpsChartMode("battery_load");
     navigateToPath(`/devices/${encodeURIComponent(nextRef)}`);
+  };
+
+  const getPortHref = (ip: string, ifIndex: number, deviceId?: number | null) => {
+    const resolvedId = deviceId ?? deviceIdByIp[ip] ?? null;
+    const ref = resolvedId != null ? String(resolvedId) : ip;
+    return `/devices/${encodeURIComponent(ref)}/ports/${ifIndex}`;
+  };
+
+  const openPortPage = (ip: string, ifIndex: number, deviceId?: number | null) => {
+    const resolvedId = deviceId ?? deviceIdByIp[ip] ?? null;
+    const nextRef = resolvedId != null ? String(resolvedId) : ip;
+    const isSameDevice =
+      selectedDeviceRefRef.current === nextRef ||
+      selectedDeviceRefRef.current === ip ||
+      selectedDeviceDetailIpRef.current === ip;
+    if (!isSameDevice) {
+      setSelectedDeviceDetailIp(ip);
+      setDeviceDetail(null);
+      setDeviceDetailError(null);
+    }
+    if (selectedPortIfIndexRef.current !== ifIndex || !isSameDevice) {
+      setPortDetail(null);
+      setPortDetailError(null);
+    }
+    navigateToPath(`/devices/${encodeURIComponent(nextRef)}/ports/${ifIndex}`);
+  };
+
+  const handlePollPortSnmp = async () => {
+    const devIp = portDetail?.device?.ip_address || activeDetailIp;
+    const devRef = selectedDeviceRefRef.current || devIp;
+    const portIdx = selectedPortIfIndexRef.current;
+    if (!devIp || !devRef || portIdx == null) return;
+    setPortPollingNow(true);
+    try {
+      await fetch(`/api/devices/${encodeURIComponent(devIp)}/poll-snmp`, { method: "POST" });
+      await fetchPortDetail(devRef, portIdx, portDetailRangeRef.current, false);
+    } catch {
+      // ignore
+    } finally {
+      setPortPollingNow(false);
+    }
   };
 
   const handleRematchAllMibs = async () => {
@@ -5249,7 +5552,17 @@ export const App: React.FC = () => {
       }
       if (activeTab === "devices") {
         fetchAllDevices();
-        if (selectedDeviceRef) fetchDeviceDetail(selectedDeviceRef);
+        if (selectedDeviceRef) {
+          fetchDeviceDetail(selectedDeviceRef);
+          if (selectedPortIfIndexRef.current != null) {
+            fetchPortDetail(
+              selectedDeviceRef,
+              selectedPortIfIndexRef.current,
+              portDetailRangeRef.current,
+              false,
+            );
+          }
+        }
       }
       if (activeTab === "snmp") {
         fetchInterfaces();
@@ -5304,18 +5617,27 @@ export const App: React.FC = () => {
       const nextRoute = parseAppRoute(window.location.pathname);
       selectedDeviceRefRef.current = nextRoute.deviceRef;
       deviceSettingsOpenRef.current = nextRoute.deviceSettings;
+      selectedPortIfIndexRef.current = nextRoute.portIfIndex;
       setActiveTab(nextRoute.tab);
       setNavMenuOpen(false);
       setSelectedDeviceRef(nextRoute.deviceRef);
       setDeviceSettingsOpen(nextRoute.deviceSettings);
+      setSelectedPortIfIndex(nextRoute.portIfIndex);
       setDeviceSettingsFeedback(null);
       if (!nextRoute.deviceRef) {
         deviceDetailReqIdRef.current += 1;
+        portDetailReqIdRef.current += 1;
         selectedDeviceDetailIpRef.current = null;
         lastLoadedDeviceRef.current = null;
         setSelectedDeviceDetailIp(null);
         setDeviceDetail(null);
         setDeviceDetailError(null);
+        setPortDetail(null);
+        setPortDetailError(null);
+      } else if (nextRoute.portIfIndex == null) {
+        portDetailReqIdRef.current += 1;
+        setPortDetail(null);
+        setPortDetailError(null);
       }
     };
     window.addEventListener("popstate", onPopState);
@@ -5411,10 +5733,23 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const devIp = deviceDetail?.ip_address || selectedDeviceDetailIp;
-    if (devIp && detailIfIndex >= 0) {
+    if (devIp && detailIfIndex >= 0 && selectedPortIfIndex == null) {
       fetchDetailTrend(devIp, detailIfIndex, detailTrendRange);
     }
-  }, [deviceDetail?.ip_address, selectedDeviceDetailIp, detailIfIndex, detailTrendRange]);
+  }, [
+    deviceDetail?.ip_address,
+    selectedDeviceDetailIp,
+    detailIfIndex,
+    detailTrendRange,
+    selectedPortIfIndex,
+  ]);
+
+  useEffect(() => {
+    if (!selectedDeviceRef || selectedPortIfIndex == null) {
+      return;
+    }
+    fetchPortDetail(selectedDeviceRef, selectedPortIfIndex, portDetailRange, true);
+  }, [selectedDeviceRef, selectedPortIfIndex, portDetailRange]);
 
   useEffect(() => {
     const devIp = deviceDetail?.ip_address || selectedDeviceDetailIp;
@@ -5445,12 +5780,22 @@ export const App: React.FC = () => {
     if (typeof document === "undefined") return;
     if (activeTab === "devices" && selectedDeviceRef) {
       const host =
+        portDetail?.device?.hostname ||
         deviceDetail?.resolved_identity?.hostname ||
         deviceDetail?.snmp_system?.sys_name ||
+        portDetail?.device?.ip_address ||
         deviceDetail?.ip_address ||
         selectedDeviceDetailIp ||
         `Device #${selectedDeviceRef}`;
-      const idTag = deviceDetail?.device_id != null ? ` (#${deviceDetail.device_id})` : "";
+      const idTag =
+        (portDetail?.device?.device_id ?? deviceDetail?.device_id) != null
+          ? ` (#${portDetail?.device?.device_id ?? deviceDetail?.device_id})`
+          : "";
+      if (selectedPortIfIndex != null) {
+        const portLabel = portDetail?.port?.if_name || `Port #${selectedPortIfIndex}`;
+        document.title = `NetDash — ${host} • ${portLabel} (#${selectedPortIfIndex})`;
+        return;
+      }
       document.title = `NetDash — ${host}${idTag}`;
       return;
     }
@@ -5466,11 +5811,16 @@ export const App: React.FC = () => {
   }, [
     activeTab,
     selectedDeviceRef,
+    selectedPortIfIndex,
     selectedDeviceDetailIp,
     deviceDetail?.device_id,
     deviceDetail?.ip_address,
     deviceDetail?.resolved_identity?.hostname,
     deviceDetail?.snmp_system?.sys_name,
+    portDetail?.device?.device_id,
+    portDetail?.device?.hostname,
+    portDetail?.device?.ip_address,
+    portDetail?.port?.if_name,
   ]);
 
   useEffect(() => {
@@ -8695,8 +9045,944 @@ export const App: React.FC = () => {
           </div>
         )}
 
+        {/* ==================== PER-DEVICE PORT TELEMETRY PAGE ==================== */}
+        {activeTab === "devices" && selectedDeviceRef && selectedPortIfIndex != null && (() => {
+          const pDev = portDetail?.device;
+          const pInfo = portDetail?.port;
+          const pSum = portDetail?.summary;
+          const portSeries = portDetail?.series || [];
+          const allPorts = portDetail?.all_ports || [];
+          const currPortPos = allPorts.findIndex((ap) => ap.if_index === selectedPortIfIndex);
+          const prevPortItem = currPortPos > 0 ? allPorts[currPortPos - 1] : null;
+          const nextPortItem =
+            currPortPos >= 0 && currPortPos < allPorts.length - 1 ? allPorts[currPortPos + 1] : null;
+
+          const displayDeviceIp = pDev?.ip_address || activeDetailIp || selectedDeviceRef;
+          const displayDeviceName =
+            pDev?.hostname ||
+            deviceDetail?.resolved_identity?.hostname ||
+            deviceDetail?.snmp_system?.sys_name ||
+            displayDeviceIp;
+          const displayDeviceId = pDev?.device_id ?? deviceDetail?.device_id ?? null;
+          const backDeviceHref = `/devices/${encodeURIComponent(
+            displayDeviceId != null ? String(displayDeviceId) : selectedDeviceRef,
+          )}`;
+          const totalErrWindow =
+            (pSum?.total_in_errors_window || 0) + (pSum?.total_out_errors_window || 0);
+          const totalDscWindow =
+            (pSum?.total_in_discards_window || 0) + (pSum?.total_out_discards_window || 0);
+          const totalErrLifetime = (pInfo?.in_errors || 0) + (pInfo?.out_errors || 0);
+          const totalDscLifetime = (pInfo?.in_discards || 0) + (pInfo?.out_discards || 0);
+          const maxUtilNow = Math.max(pInfo?.in_util_pct || 0, pInfo?.out_util_pct || 0);
+
+          return (
+            <div className="space-y-6">
+              {/* Top Header & Navigation Bar */}
+              <div className="space-y-3 rounded-xl border border-slate-800 bg-[#111827] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <a
+                      href={backDeviceHref}
+                      onClick={(e) => {
+                        if (isModifiedClick(e)) return;
+                        e.preventDefault();
+                        openDevicePage(displayDeviceIp, displayDeviceId);
+                      }}
+                      className="flex items-center gap-1.5 rounded-md border border-slate-700 bg-[#090D16] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+                    >
+                      <ArrowLeft className="h-3.5 w-3.5" /> Back to {displayDeviceName}
+                    </a>
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="rounded border border-sky-500/35 bg-sky-500/15 px-2 py-0.5 font-mono-tabular text-[11px] font-semibold text-sky-300">
+                          ifIndex #{selectedPortIfIndex}
+                        </span>
+                        <h2 className="font-mono-tabular text-base font-bold text-white">
+                          {pInfo?.if_name || `Port #${selectedPortIfIndex}`}
+                        </h2>
+                        {pInfo && (
+                          <>
+                            <span
+                              className={`rounded px-2 py-0.5 font-mono-tabular text-[11px] font-semibold ${
+                                pInfo.oper_status === 1
+                                  ? "bg-emerald-500/15 text-emerald-400"
+                                  : "bg-slate-800 text-slate-400"
+                              }`}
+                            >
+                              OPER: {pInfo.oper_status === 1 ? "UP" : "DOWN"}
+                            </span>
+                            <span
+                              className={`rounded border px-2 py-0.5 font-mono-tabular text-[11px] ${
+                                pInfo.admin_status === 1
+                                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                                  : pInfo.admin_status === 3
+                                    ? "border-amber-500/30 bg-amber-500/10 text-amber-300"
+                                    : "border-rose-500/30 bg-rose-500/10 text-rose-300"
+                              }`}
+                            >
+                              ADMIN:{" "}
+                              {pInfo.admin_status === 1
+                                ? "UP"
+                                : pInfo.admin_status === 3
+                                  ? "TESTING"
+                                  : "DOWN"}
+                            </span>
+                            <span className="rounded border border-slate-700 bg-[#090D16] px-2 py-0.5 font-mono-tabular text-[11px] text-slate-300">
+                              {pInfo.if_speed_bps > 0 ? formatBps(pInfo.if_speed_bps) : "Auto Speed"}
+                            </span>
+                            {pInfo.duplex && pInfo.duplex !== "unknown" && (
+                              <span className="rounded border border-slate-700 bg-[#090D16] px-2 py-0.5 font-mono-tabular text-[11px] uppercase text-slate-300">
+                                {pInfo.duplex} Duplex
+                              </span>
+                            )}
+                            {pInfo.mtu > 0 && (
+                              <span className="rounded border border-slate-700 bg-[#090D16] px-2 py-0.5 font-mono-tabular text-[11px] text-slate-400">
+                                MTU {pInfo.mtu}
+                              </span>
+                            )}
+                            {pInfo.if_type_label && pInfo.if_type_label !== "Unknown" && (
+                              <span className="rounded border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 text-[11px] text-indigo-300">
+                                {pInfo.if_type_label}
+                              </span>
+                            )}
+                          </>
+                        )}
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-slate-400">
+                        <a
+                          href="/devices"
+                          onClick={(e) => {
+                            if (isModifiedClick(e)) return;
+                            e.preventDefault();
+                            navigateToTab("devices");
+                          }}
+                          className="hover:text-slate-200"
+                        >
+                          Devices
+                        </a>
+                        <span>/</span>
+                        <a
+                          href={backDeviceHref}
+                          onClick={(e) => {
+                            if (isModifiedClick(e)) return;
+                            e.preventDefault();
+                            openDevicePage(displayDeviceIp, displayDeviceId);
+                          }}
+                          className="font-medium text-sky-400 hover:text-sky-300"
+                        >
+                          {displayDeviceName} ({displayDeviceIp})
+                        </a>
+                        <span>/</span>
+                        <span className="font-mono-tabular text-slate-300">
+                          {pInfo?.if_name || `Port #${selectedPortIfIndex}`}
+                        </span>
+                        {(pInfo?.if_alias || pInfo?.if_descr) &&
+                          pInfo.if_alias !== pInfo.if_name && (
+                            <span className="text-slate-500">
+                              • {pInfo.if_alias || pInfo.if_descr}
+                            </span>
+                          )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-[#090D16] p-1">
+                      {["1h", "6h", "24h", "7d", "30d", "1y", "all"].map((rk) => (
+                        <button
+                          key={rk}
+                          type="button"
+                          onClick={() => setPortDetailRange(rk)}
+                          className={`rounded px-2.5 py-1 font-mono-tabular text-xs font-medium uppercase transition ${
+                            portDetailRange === rk
+                              ? "bg-emerald-600 text-white"
+                              : "text-slate-400 hover:text-slate-200"
+                          }`}
+                        >
+                          {rk}
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        fetchPortDetail(selectedDeviceRef, selectedPortIfIndex, portDetailRange, false)
+                      }
+                      disabled={loadingPortDetail}
+                      className="flex items-center gap-1.5 rounded-md border border-slate-700 bg-[#090D16] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${loadingPortDetail ? "animate-spin" : ""}`}
+                      />
+                      <span>{loadingPortDetail ? "Refreshing..." : "Refresh"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handlePollPortSnmp}
+                      disabled={portPollingNow}
+                      className="flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                    >
+                      <Zap className={`h-3.5 w-3.5 ${portPollingNow ? "animate-pulse" : ""}`} />
+                      <span>{portPollingNow ? "Polling..." : "Poll SNMP Now"}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Port Switcher Bar */}
+                {allPorts.length > 1 && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/80 pt-3">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="text-slate-400">Switch Port:</span>
+                      <select
+                        value={selectedPortIfIndex}
+                        onChange={(e) => {
+                          const nextIdx = Number(e.target.value);
+                          if (nextIdx > 0) {
+                            openPortPage(displayDeviceIp, nextIdx, displayDeviceId);
+                          }
+                        }}
+                        className="max-w-md rounded-md border border-slate-700 bg-[#090D16] px-2.5 py-1.5 font-mono-tabular text-xs text-white"
+                      >
+                        {allPorts.map((ap) => (
+                          <option key={ap.if_index} value={ap.if_index}>
+                            #{ap.if_index} — {ap.if_name}
+                            {ap.if_alias ? ` (${ap.if_alias})` : ""} [
+                            {ap.if_oper_status === 1 ? "UP" : "DOWN"}]
+                          </option>
+                        ))}
+                      </select>
+                      <span className="font-mono-tabular text-[11px] text-slate-500">
+                        {currPortPos >= 0 ? `${currPortPos + 1} / ${allPorts.length} ports` : `${allPorts.length} ports`}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={!prevPortItem}
+                        onClick={() =>
+                          prevPortItem &&
+                          openPortPage(displayDeviceIp, prevPortItem.if_index, displayDeviceId)
+                        }
+                        className="rounded border border-slate-700 bg-[#090D16] px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800 disabled:opacity-40"
+                      >
+                        ← {prevPortItem ? prevPortItem.if_name : "Prev"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!nextPortItem}
+                        onClick={() =>
+                          nextPortItem &&
+                          openPortPage(displayDeviceIp, nextPortItem.if_index, displayDeviceId)
+                        }
+                        className="rounded border border-slate-700 bg-[#090D16] px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800 disabled:opacity-40"
+                      >
+                        {nextPortItem ? nextPortItem.if_name : "Next"} →
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {loadingPortDetail && !portDetail ? (
+                <div className="rounded-xl border border-slate-800 bg-[#111827] p-10 text-center text-xs text-slate-400">
+                  Loading port #{selectedPortIfIndex} telemetry for {displayDeviceName}...
+                </div>
+              ) : portDetailError && !portDetail ? (
+                <div className="rounded-xl border border-rose-500/35 bg-[#111827] p-8 text-center">
+                  <div className="text-sm font-semibold text-rose-300">{portDetailError}</div>
+                  <p className="mt-1 text-xs text-slate-400">
+                    The requested port index was not found on this device.
+                  </p>
+                  <a
+                    href={backDeviceHref}
+                    onClick={(e) => {
+                      if (isModifiedClick(e)) return;
+                      e.preventDefault();
+                      openDevicePage(displayDeviceIp, displayDeviceId);
+                    }}
+                    className="mt-4 inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-[#090D16] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" /> Return to {displayDeviceName}
+                  </a>
+                </div>
+              ) : portDetail && pInfo ? (
+                <>
+                  {/* 4 KPI Summary Cards */}
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                    <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
+                      <div className="flex items-center justify-between text-xs text-slate-400">
+                        <span>Live Bandwidth (RX / TX)</span>
+                        <Activity className="h-4 w-4 text-emerald-400" />
+                      </div>
+                      <div className="mt-2 font-mono-tabular text-base font-bold text-white">
+                        <span className="text-emerald-400">{formatBps(pInfo.in_bps)}</span>
+                        <span className="mx-1.5 text-slate-600">/</span>
+                        <span className="text-sky-400">{formatBps(pInfo.out_bps)}</span>
+                      </div>
+                      <div className="mt-1.5 flex items-center justify-between font-mono-tabular text-[11px] text-slate-400">
+                        <span>
+                          Peak: {formatBps(pSum?.peak_in_bps)} / {formatBps(pSum?.peak_out_bps)}
+                        </span>
+                        <span>
+                          Vol: {formatBytes(pSum?.rx_bytes_window)} /{" "}
+                          {formatBytes(pSum?.tx_bytes_window)}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
+                      <div className="flex items-center justify-between text-xs text-slate-400">
+                        <span>Link Utilization (% Capacity)</span>
+                        <Network className="h-4 w-4 text-sky-400" />
+                      </div>
+                      <div className="mt-2 font-mono-tabular text-base font-bold text-white">
+                        {pInfo.if_speed_bps > 0 ? (
+                          <>
+                            <span className="text-emerald-400">{pInfo.in_util_pct.toFixed(2)}%</span>
+                            <span className="mx-1.5 text-slate-600">/</span>
+                            <span className="text-sky-400">{pInfo.out_util_pct.toFixed(2)}%</span>
+                          </>
+                        ) : (
+                          <span className="text-slate-400">Unknown Link Speed</span>
+                        )}
+                      </div>
+                      <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                        <div
+                          style={{ width: `${Math.min(100, maxUtilNow)}%` }}
+                          className={`h-full rounded-full ${
+                            maxUtilNow >= 85
+                              ? "bg-rose-500"
+                              : maxUtilNow >= 60
+                                ? "bg-amber-500"
+                                : "bg-emerald-500"
+                          }`}
+                        />
+                      </div>
+                      <div className="mt-1 font-mono-tabular text-[11px] text-slate-400">
+                        Peak in window: {pSum?.peak_in_util_pct.toFixed(2)}% IN /{" "}
+                        {pSum?.peak_out_util_pct.toFixed(2)}% OUT
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
+                      <div className="flex items-center justify-between text-xs text-slate-400">
+                        <span>Packet Rate (RX / TX)</span>
+                        <Server className="h-4 w-4 text-violet-400" />
+                      </div>
+                      <div className="mt-2 font-mono-tabular text-base font-bold text-white">
+                        <span className="text-violet-300">{formatPps(pInfo.in_pps)}</span>
+                        <span className="mx-1.5 text-slate-600">/</span>
+                        <span className="text-sky-400">{formatPps(pInfo.out_pps)}</span>
+                      </div>
+                      <div className="mt-1.5 flex items-center justify-between font-mono-tabular text-[11px] text-slate-400">
+                        <span>
+                          Peak: {formatPps(pSum?.peak_in_pps)} / {formatPps(pSum?.peak_out_pps)}
+                        </span>
+                        <span>
+                          Window: {formatCompactCount(pSum?.total_in_pkts_window)} /{" "}
+                          {formatCompactCount(pSum?.total_out_pkts_window)}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
+                      <div className="flex items-center justify-between text-xs text-slate-400">
+                        <span>Errors &amp; Discards</span>
+                        {totalErrWindow > 0 || totalDscWindow > 0 ? (
+                          <AlertTriangle className="h-4 w-4 text-amber-400" />
+                        ) : (
+                          <ShieldCheck className="h-4 w-4 text-emerald-400" />
+                        )}
+                      </div>
+                      <div className="mt-2 font-mono-tabular text-base font-bold">
+                        {totalErrWindow === 0 && totalDscWindow === 0 ? (
+                          <span className="text-emerald-400">Healthy (0 in window)</span>
+                        ) : (
+                          <span className="text-rose-400">
+                            {totalErrWindow.toLocaleString()} Err /{" "}
+                            {totalDscWindow.toLocaleString()} Drop
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-1.5 flex items-center justify-between font-mono-tabular text-[11px] text-slate-400">
+                        <span>
+                          Lifetime Err: {formatCompactCount(totalErrLifetime)}
+                        </span>
+                        <span>
+                          Lifetime Drops: {formatCompactCount(totalDscLifetime)}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 4 Port Telemetry Graphs (Traffic, Utilization, Packets, Errors & Discards) */}
+                  <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+                    {/* Graph 1: Traffic Throughput */}
+                    <div className="rounded-xl border border-slate-800 bg-[#111827] p-5">
+                      <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <h3 className="text-sm font-semibold text-white">
+                            Traffic Throughput (Bandwidth)
+                          </h3>
+                          <p className="text-xs text-slate-400">
+                            Avg: <span className="font-mono-tabular text-emerald-400">{formatBps(pSum?.avg_in_bps)}</span> IN •{" "}
+                            <span className="font-mono-tabular text-sky-400">{formatBps(pSum?.avg_out_bps)}</span> OUT
+                          </p>
+                        </div>
+                        {pInfo.if_speed_bps > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPortBwScaleMode((prev) => (prev === "auto" ? "link" : "auto"))
+                            }
+                            className={`rounded border px-2 py-0.5 font-mono-tabular text-[11px] transition ${
+                              portBwScaleMode === "link"
+                                ? "border-sky-500/40 bg-sky-500/15 text-sky-300"
+                                : "border-slate-700 bg-[#090D16] text-slate-300 hover:bg-slate-800"
+                            }`}
+                          >
+                            {portBwScaleMode === "link"
+                              ? `Scale: ${formatBps(pInfo.if_speed_bps)}`
+                              : "Scale: Auto"}
+                          </button>
+                        )}
+                      </div>
+                      <DualAreaSparkChart
+                        showYAxis={true}
+                        fixedMaxBps={
+                          portBwScaleMode === "link" && pInfo.if_speed_bps > 0
+                            ? pInfo.if_speed_bps
+                            : null
+                        }
+                        windowMs={rangeKeyToWindowMs(portDetailRange)}
+                        points={portSeries.map((pt) => ({
+                          label: pt.time,
+                          inVal: pt.avg_in_bps,
+                          outVal: pt.avg_out_bps,
+                          p95In: pt.max_in_bps,
+                        }))}
+                      />
+                    </div>
+
+                    {/* Graph 2: Link Utilization (%) */}
+                    <div className="rounded-xl border border-slate-800 bg-[#111827] p-5">
+                      <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <h3 className="text-sm font-semibold text-white">
+                            Traffic Utilization (% of Link Capacity)
+                          </h3>
+                          <p className="text-xs text-slate-400">
+                            Peak: <span className="font-mono-tabular text-emerald-400">{pSum?.peak_in_util_pct.toFixed(2)}%</span> IN •{" "}
+                            <span className="font-mono-tabular text-sky-400">{pSum?.peak_out_util_pct.toFixed(2)}%</span> OUT
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPortUtilScaleMode((prev) => (prev === "auto" ? "full" : "auto"))
+                          }
+                          className={`rounded border px-2 py-0.5 font-mono-tabular text-[11px] transition ${
+                            portUtilScaleMode === "full"
+                              ? "border-sky-500/40 bg-sky-500/15 text-sky-300"
+                              : "border-slate-700 bg-[#090D16] text-slate-300 hover:bg-slate-800"
+                          }`}
+                        >
+                          {portUtilScaleMode === "full" ? "Scale: 0–100%" : "Scale: Auto"}
+                        </button>
+                      </div>
+                      <DualAreaSparkChart
+                        showYAxis={true}
+                        fixedMaxBps={portUtilScaleMode === "full" ? 100 : null}
+                        windowMs={rangeKeyToWindowMs(portDetailRange)}
+                        primaryLabel="Inbound Util"
+                        secondaryLabel="Outbound Util"
+                        primaryShortLabel="In Util"
+                        secondaryShortLabel="Out Util"
+                        yAxisLabel="%"
+                        formatValue={(v) => `${v.toFixed(2)}%`}
+                        formatAxisTick={(v) => `${v >= 10 ? v.toFixed(0) : v.toFixed(1)}%`}
+                        points={portSeries.map((pt) => ({
+                          label: pt.time,
+                          inVal: pt.in_util_pct,
+                          outVal: pt.out_util_pct,
+                        }))}
+                      />
+                    </div>
+
+                    {/* Graph 3: Packet Rate & Packet Count */}
+                    <div className="rounded-xl border border-slate-800 bg-[#111827] p-5">
+                      <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <h3 className="text-sm font-semibold text-white">
+                            Packet Rate &amp; Packet Volume
+                          </h3>
+                          <p className="text-xs text-slate-400">
+                            {pSum?.has_packet_telemetry ? (
+                              <>
+                                Total in window:{" "}
+                                <span className="font-mono-tabular text-violet-300">
+                                  {formatCompactCount(pSum.total_in_pkts_window)} IN
+                                </span>{" "}
+                                •{" "}
+                                <span className="font-mono-tabular text-sky-400">
+                                  {formatCompactCount(pSum.total_out_pkts_window)} OUT
+                                </span>
+                              </>
+                            ) : (
+                              "Packet rate & counters begin recording on the next SNMP poll cycle."
+                            )}
+                          </p>
+                        </div>
+                        <div className="inline-flex items-center rounded border border-slate-700 bg-[#090D16] p-0.5 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => setPortPktMode("pps")}
+                            className={`rounded px-2 py-0.5 transition ${
+                              portPktMode === "pps"
+                                ? "bg-violet-500/25 font-semibold text-violet-200"
+                                : "text-slate-400 hover:text-slate-200"
+                            }`}
+                          >
+                            Rate (pps)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPortPktMode("count")}
+                            className={`rounded px-2 py-0.5 transition ${
+                              portPktMode === "count"
+                                ? "bg-violet-500/25 font-semibold text-violet-200"
+                                : "text-slate-400 hover:text-slate-200"
+                            }`}
+                          >
+                            Count (pkts)
+                          </button>
+                        </div>
+                      </div>
+                      <DualAreaSparkChart
+                        showYAxis={true}
+                        windowMs={rangeKeyToWindowMs(portDetailRange)}
+                        primaryLabel={portPktMode === "pps" ? "Inbound (pps)" : "Inbound Packets"}
+                        secondaryLabel={
+                          portPktMode === "pps" ? "Outbound (pps)" : "Outbound Packets"
+                        }
+                        primaryShortLabel={portPktMode === "pps" ? "RX Rate" : "RX Pkts"}
+                        secondaryShortLabel={portPktMode === "pps" ? "TX Rate" : "TX Pkts"}
+                        primaryColor="#A78BFA"
+                        secondaryColor="#38BDF8"
+                        yAxisLabel={portPktMode === "pps" ? "pps" : "pkts"}
+                        formatValue={(v) =>
+                          portPktMode === "pps"
+                            ? formatPps(v)
+                            : `${Math.round(v).toLocaleString()} pkts`
+                        }
+                        formatAxisTick={(v) =>
+                          v >= 1000 ? formatCompactCount(v) : Math.round(v).toString()
+                        }
+                        points={portSeries.map((pt) => ({
+                          label: pt.time,
+                          inVal: portPktMode === "pps" ? pt.in_pps : pt.in_pkts_delta,
+                          outVal: portPktMode === "pps" ? pt.out_pps : pt.out_pkts_delta,
+                        }))}
+                      />
+                    </div>
+
+                    {/* Graph 4: Errors & Discards */}
+                    <div className="rounded-xl border border-slate-800 bg-[#111827] p-5">
+                      <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <h3 className="text-sm font-semibold text-white">
+                            Port Errors &amp; Packet Discards
+                          </h3>
+                          <p className="text-xs text-slate-400">
+                            Window Err:{" "}
+                            <span className="font-mono-tabular text-rose-400">
+                              {(pSum?.total_in_errors_window || 0).toLocaleString()} IN
+                            </span>{" "}
+                            /{" "}
+                            <span className="font-mono-tabular text-amber-400">
+                              {(pSum?.total_out_errors_window || 0).toLocaleString()} OUT
+                            </span>{" "}
+                            • Discards:{" "}
+                            <span className="font-mono-tabular text-fuchsia-300">
+                              {totalDscWindow.toLocaleString()}
+                            </span>
+                          </p>
+                        </div>
+                        <span className="rounded border border-slate-700 bg-[#090D16] px-2 py-0.5 font-mono-tabular text-[11px] text-slate-400">
+                          {portDetail.source_table}
+                        </span>
+                      </div>
+                      <DualAreaSparkChart
+                        showYAxis={true}
+                        windowMs={rangeKeyToWindowMs(portDetailRange)}
+                        primaryLabel="In Errors"
+                        secondaryLabel="Out Errors"
+                        primaryShortLabel="In Err"
+                        secondaryShortLabel="Out Err"
+                        primaryColor="#F43F5E"
+                        secondaryColor="#F59E0B"
+                        yAxisLabel="cnt"
+                        formatValue={(v) => `${Math.round(v).toLocaleString()} events`}
+                        formatAxisTick={(v) => Math.round(v).toLocaleString()}
+                        points={portSeries.map((pt) => ({
+                          label: pt.time,
+                          inVal: pt.in_errors_delta,
+                          outVal: pt.out_errors_delta,
+                        }))}
+                        extraSeries={[
+                          {
+                            key: "in_discards",
+                            label: "In Discards",
+                            color: "#E879F9",
+                            points: portSeries.map((pt) => ({
+                              label: pt.time,
+                              val: pt.in_discards_delta,
+                            })),
+                          },
+                          {
+                            key: "out_discards",
+                            label: "Out Discards",
+                            color: "#FB923C",
+                            points: portSeries.map((pt) => ({
+                              label: pt.time,
+                              val: pt.out_discards_delta,
+                            })),
+                          },
+                        ]}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Port Metadata, Cumulative Counters & Connected Context */}
+                  <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+                    {/* Left Card: Interface Specification & Counters */}
+                    <div className="space-y-4 rounded-xl border border-slate-800 bg-[#111827] p-5">
+                      <h3 className="text-sm font-semibold text-white">
+                        Interface Specification &amp; Cumulative Counters
+                      </h3>
+                      <div className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-3">
+                        <div className="rounded-lg border border-slate-800 bg-[#090D16] p-2.5">
+                          <div className="text-[11px] text-slate-400">Interface Name / ifIndex</div>
+                          <div className="mt-0.5 font-mono-tabular font-semibold text-white">
+                            {pInfo.if_name} (#{pInfo.if_index})
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-slate-800 bg-[#090D16] p-2.5">
+                          <div className="text-[11px] text-slate-400">Description / Alias</div>
+                          <div className="mt-0.5 truncate text-slate-200" title={pInfo.if_alias || pInfo.if_descr}>
+                            {pInfo.if_alias || pInfo.if_descr || "—"}
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-slate-800 bg-[#090D16] p-2.5">
+                          <div className="text-[11px] text-slate-400">Media Type</div>
+                          <div className="mt-0.5 text-slate-200">{pInfo.if_type_label}</div>
+                        </div>
+                        <div className="rounded-lg border border-slate-800 bg-[#090D16] p-2.5">
+                          <div className="text-[11px] text-slate-400">MAC Address</div>
+                          <div className="mt-0.5 font-mono-tabular text-slate-200">
+                            {pInfo.mac_address || "—"}
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-slate-800 bg-[#090D16] p-2.5">
+                          <div className="text-[11px] text-slate-400">Speed / Duplex / MTU</div>
+                          <div className="mt-0.5 font-mono-tabular text-slate-200">
+                            {pInfo.if_speed_bps > 0 ? formatBps(pInfo.if_speed_bps) : "Auto"} •{" "}
+                            {pInfo.duplex !== "unknown" ? pInfo.duplex : "—"} •{" "}
+                            {pInfo.mtu > 0 ? `${pInfo.mtu}` : "—"}
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-slate-800 bg-[#090D16] p-2.5">
+                          <div className="text-[11px] text-slate-400">Last Link Change</div>
+                          <div className="mt-0.5 font-mono-tabular text-slate-200">
+                            {pInfo.last_change_ago_sec != null
+                              ? `${formatDurationCompact(pInfo.last_change_ago_sec)} ago`
+                              : "—"}
+                          </div>
+                        </div>
+                      </div>
+
+                      {portDetail.ip_addresses && portDetail.ip_addresses.length > 0 && (
+                        <div className="rounded-lg border border-slate-800 bg-[#090D16] p-3 text-xs">
+                          <div className="mb-1.5 text-[11px] font-medium text-slate-400">
+                            Assigned IP Addresses (IP-MIB)
+                          </div>
+                          <div className="flex flex-wrap gap-2 font-mono-tabular">
+                            {portDetail.ip_addresses.map((ipObj, idx) => (
+                              <span
+                                key={idx}
+                                className="rounded border border-slate-700 bg-[#111827] px-2 py-0.5 text-emerald-400"
+                              >
+                                {ipObj.ip}
+                                {ipObj.mask ? ` / ${ipObj.mask}` : ""}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left font-mono-tabular text-xs">
+                          <thead>
+                            <tr className="border-b border-slate-800 text-slate-400">
+                              <th className="pb-2 font-sans font-medium">SNMP Counter</th>
+                              <th className="pb-2 text-right font-sans font-medium">Inbound (RX)</th>
+                              <th className="pb-2 text-right font-sans font-medium">
+                                Outbound (TX)
+                              </th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-800/60">
+                            <tr>
+                              <td className="py-2 font-sans text-slate-300">Total Bytes</td>
+                              <td className="py-2 text-right text-emerald-400">
+                                {formatBytes(pInfo.in_octets)}
+                              </td>
+                              <td className="py-2 text-right text-sky-400">
+                                {formatBytes(pInfo.out_octets)}
+                              </td>
+                            </tr>
+                            <tr>
+                              <td className="py-2 font-sans text-slate-300">Unicast Packets</td>
+                              <td className="py-2 text-right text-slate-200">
+                                {pInfo.in_ucast_pkts.toLocaleString()}
+                              </td>
+                              <td className="py-2 text-right text-slate-200">
+                                {pInfo.out_ucast_pkts.toLocaleString()}
+                              </td>
+                            </tr>
+                            <tr>
+                              <td className="py-2 font-sans text-slate-300">Multicast Packets</td>
+                              <td className="py-2 text-right text-slate-300">
+                                {pInfo.in_mcast_pkts.toLocaleString()}
+                              </td>
+                              <td className="py-2 text-right text-slate-300">
+                                {pInfo.out_mcast_pkts.toLocaleString()}
+                              </td>
+                            </tr>
+                            <tr>
+                              <td className="py-2 font-sans text-slate-300">Broadcast Packets</td>
+                              <td className="py-2 text-right text-slate-300">
+                                {pInfo.in_bcast_pkts.toLocaleString()}
+                              </td>
+                              <td className="py-2 text-right text-slate-300">
+                                {pInfo.out_bcast_pkts.toLocaleString()}
+                              </td>
+                            </tr>
+                            <tr>
+                              <td className="py-2 font-sans text-slate-300">Interface Errors</td>
+                              <td
+                                className={`py-2 text-right ${
+                                  pInfo.in_errors > 0 ? "text-rose-400" : "text-slate-400"
+                                }`}
+                              >
+                                {pInfo.in_errors.toLocaleString()}
+                              </td>
+                              <td
+                                className={`py-2 text-right ${
+                                  pInfo.out_errors > 0 ? "text-amber-400" : "text-slate-400"
+                                }`}
+                              >
+                                {pInfo.out_errors.toLocaleString()}
+                              </td>
+                            </tr>
+                            <tr>
+                              <td className="py-2 font-sans text-slate-300">Packet Discards</td>
+                              <td
+                                className={`py-2 text-right ${
+                                  pInfo.in_discards > 0 ? "text-fuchsia-300" : "text-slate-400"
+                                }`}
+                              >
+                                {pInfo.in_discards.toLocaleString()}
+                              </td>
+                              <td
+                                className={`py-2 text-right ${
+                                  pInfo.out_discards > 0 ? "text-orange-300" : "text-slate-400"
+                                }`}
+                              >
+                                {pInfo.out_discards.toLocaleString()}
+                              </td>
+                            </tr>
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+
+                    {/* Right Card: LLDP Neighbors, PoE / SFP Telemetry & Connected Clients */}
+                    <div className="space-y-4 rounded-xl border border-slate-800 bg-[#111827] p-5">
+                      <h3 className="text-sm font-semibold text-white">
+                        Connected Neighbors, PoE &amp; Attached Hosts
+                      </h3>
+
+                      {portDetail.unifi_port && (
+                        <div className="rounded-lg border border-slate-800 bg-[#090D16] p-3.5 text-xs">
+                          <div className="mb-2 flex items-center justify-between">
+                            <span className="font-semibold text-sky-300">
+                              Switch Port Telemetry ({portDetail.unifi_port.name || `Port #${portDetail.unifi_port.port_idx}`})
+                            </span>
+                            {portDetail.unifi_port.poe_enable && (
+                              <span className="rounded border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 font-mono-tabular text-[11px] text-amber-300">
+                                PoE Active • {Number(portDetail.unifi_port.poe_power || 0).toFixed(2)} W
+                              </span>
+                            )}
+                          </div>
+                          <div className="grid grid-cols-2 gap-2 font-mono-tabular text-[11px] text-slate-300 sm:grid-cols-3">
+                            <div>
+                              Media:{" "}
+                              <span className="text-white">{portDetail.unifi_port.media || "—"}</span>
+                            </div>
+                            <div>
+                              Negotiated:{" "}
+                              <span className="text-white">
+                                {portDetail.unifi_port.speed ? `${portDetail.unifi_port.speed} Mbps` : "—"}
+                              </span>
+                            </div>
+                            <div>
+                              PoE Power:{" "}
+                              <span className="text-amber-300">
+                                {portDetail.unifi_port.poe_power != null
+                                  ? `${Number(portDetail.unifi_port.poe_power).toFixed(2)} W`
+                                  : "Off"}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      <div>
+                        <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                          LLDP Neighbors ({portDetail.lldp_neighbors.length})
+                        </div>
+                        {portDetail.lldp_neighbors.length === 0 ? (
+                          <div className="rounded-lg border border-slate-800 bg-[#090D16] p-3 text-xs text-slate-500">
+                            No LLDP neighbor advertised on this port.
+                          </div>
+                        ) : (
+                          <div className="space-y-2">
+                            {portDetail.lldp_neighbors.map((nb, idx) => (
+                              <div
+                                key={idx}
+                                className="rounded-lg border border-slate-800 bg-[#090D16] p-3 text-xs"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="font-semibold text-white">
+                                    {nb.neighbor_name || "Unknown Neighbor"}
+                                  </span>
+                                  <span className="font-mono-tabular text-sky-400">
+                                    Remote: {nb.neighbor_port || "—"}
+                                  </span>
+                                </div>
+                                {nb.neighbor_descr && (
+                                  <p className="mt-1 text-[11px] text-slate-400">
+                                    {nb.neighbor_descr}
+                                  </p>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div>
+                        <div className="mb-2 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                          <span className="flex items-center gap-1.5">
+                            <Users className="h-3.5 w-3.5 text-emerald-400" />
+                            Connected Clients / Hosts ({portDetail.connected_clients.length})
+                          </span>
+                          {pInfo.last_polled && (
+                            <span className="flex items-center gap-1 font-mono-tabular font-normal normal-case text-slate-500">
+                              <Clock className="h-3 w-3" />
+                              Updated {new Date(pInfo.last_polled).toLocaleTimeString()}
+                            </span>
+                          )}
+                        </div>
+                        {portDetail.connected_clients.length === 0 ? (
+                          <div className="rounded-lg border border-slate-800 bg-[#090D16] p-3 text-xs text-slate-500">
+                            No downstream client MAC/IP correlated to this port yet.
+                          </div>
+                        ) : (
+                          <div className="overflow-x-auto rounded-lg border border-slate-800 bg-[#090D16]">
+                            <table className="w-full text-left font-mono-tabular text-xs">
+                              <thead>
+                                <tr className="border-b border-slate-800 text-slate-400">
+                                  <th className="px-3 py-2 font-sans font-medium">Host / IP</th>
+                                  <th className="px-3 py-2 font-sans font-medium">MAC / Vendor</th>
+                                  <th className="px-3 py-2 font-sans font-medium">VLAN</th>
+                                  <th className="px-3 py-2 text-right font-sans font-medium">
+                                    State
+                                  </th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-800/60">
+                                {portDetail.connected_clients.map((cli, idx) => (
+                                  <tr
+                                    key={`${cli.mac_address || cli.ip_address}-${idx}`}
+                                    onClick={() =>
+                                      cli.ip_address && openDevicePage(cli.ip_address, cli.device_id)
+                                    }
+                                    className={
+                                      cli.ip_address ? "cursor-pointer hover:bg-slate-800/40" : ""
+                                    }
+                                  >
+                                    <td className="px-3 py-2">
+                                      <div className="font-sans font-medium text-white">
+                                        {cli.hostname}
+                                      </div>
+                                      {cli.ip_address && (
+                                        <a
+                                          href={getDeviceHref(cli.ip_address, cli.device_id)}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            if (isModifiedClick(e)) return;
+                                            e.preventDefault();
+                                            if (cli.ip_address) {
+                                              openDevicePage(cli.ip_address, cli.device_id);
+                                            }
+                                          }}
+                                          className="text-emerald-400 underline hover:text-emerald-300"
+                                        >
+                                          {cli.ip_address}
+                                        </a>
+                                      )}
+                                    </td>
+                                    <td className="px-3 py-2 text-slate-300">
+                                      <div>{cli.mac_address || "—"}</div>
+                                      {cli.vendor && (
+                                        <div className="font-sans text-[11px] text-slate-500">
+                                          {cli.vendor}
+                                        </div>
+                                      )}
+                                    </td>
+                                    <td className="px-3 py-2 text-slate-400">
+                                      {cli.vlan_id != null ? `VLAN ${cli.vlan_id}` : "—"}
+                                    </td>
+                                    <td className="px-3 py-2 text-right">
+                                      <span
+                                        className={`inline-block rounded px-1.5 py-0.5 text-[10px] ${
+                                          cli.is_online
+                                            ? "bg-emerald-500/15 text-emerald-400"
+                                            : "bg-slate-800 text-slate-400"
+                                        }`}
+                                      >
+                                        {cli.is_online ? "ONLINE" : "OFFLINE"}
+                                      </span>
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </>
+              ) : null}
+            </div>
+          );
+        })()}
+
         {/* ==================== PER-DEVICE DETAILED TELEMETRY PAGE ==================== */}
-        {activeTab === "devices" && selectedDeviceRef && (
+        {activeTab === "devices" && selectedDeviceRef && selectedPortIfIndex == null && (
           <div className="space-y-6">
             {/* Top Bar with Back Button & Quick SNMP Actions */}
             <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-800 bg-[#111827] p-4">
@@ -10902,9 +12188,11 @@ export const App: React.FC = () => {
                                       <tr
                                         key={`${vap.index}-${vap.bssid || vap.ssid}-${idx}`}
                                         onClick={() => {
-                                          if (vap.if_index != null) {
-                                            setDetailIfIndex(
-                                              detailIfIndex === vap.if_index ? 0 : vap.if_index,
+                                          if (vap.if_index != null && deviceDetail) {
+                                            openPortPage(
+                                              deviceDetail.ip_address,
+                                              vap.if_index,
+                                              deviceDetail.device_id,
                                             );
                                           }
                                         }}
@@ -11127,8 +12415,11 @@ export const App: React.FC = () => {
                                       <tr
                                         key={wif.if_index}
                                         onClick={() =>
-                                          setDetailIfIndex(
-                                            detailIfIndex === wif.if_index ? 0 : wif.if_index,
+                                          deviceDetail &&
+                                          openPortPage(
+                                            deviceDetail.ip_address,
+                                            wif.if_index,
+                                            deviceDetail.device_id,
                                           )
                                         }
                                         className="cursor-pointer hover:bg-slate-800/50"
@@ -11882,18 +13173,54 @@ export const App: React.FC = () => {
                             </thead>
                             <tbody className="divide-y divide-slate-800/50">
                               {deviceDetail.snmp_system.extended_metrics.lldp_neighbors.map(
-                                (nb, idx) => (
-                                  <tr key={idx}>
-                                    <td className="py-2 text-emerald-400">Port #{nb.local_port}</td>
-                                    <td className="py-2 font-sans font-semibold text-white">
-                                      {nb.neighbor_name}
-                                    </td>
-                                    <td className="py-2 text-sky-400">{nb.neighbor_port}</td>
-                                    <td className="py-2 font-sans text-slate-400">
-                                      {nb.neighbor_descr}
-                                    </td>
-                                  </tr>
-                                ),
+                                (nb, idx) => {
+                                  const lpRaw = String(nb.local_port || "").trim();
+                                  const matchedPort = (deviceDetail.snmp_interfaces || []).find(
+                                    (intf) =>
+                                      String(intf.if_index) === lpRaw ||
+                                      intf.if_name.toLowerCase() === lpRaw.toLowerCase() ||
+                                      intf.if_descr.toLowerCase() === lpRaw.toLowerCase(),
+                                  );
+                                  return (
+                                    <tr key={idx}>
+                                      <td className="py-2 text-emerald-400">
+                                        {matchedPort ? (
+                                          <a
+                                            href={getPortHref(
+                                              deviceDetail.ip_address,
+                                              matchedPort.if_index,
+                                              deviceDetail.device_id,
+                                            )}
+                                            onClick={(e) => {
+                                              if (isModifiedClick(e)) return;
+                                              e.preventDefault();
+                                              openPortPage(
+                                                deviceDetail.ip_address,
+                                                matchedPort.if_index,
+                                                deviceDetail.device_id,
+                                              );
+                                            }}
+                                            className="inline-flex items-center gap-1 underline hover:text-emerald-300"
+                                          >
+                                            <span>
+                                              {matchedPort.if_name} (#{matchedPort.if_index})
+                                            </span>
+                                            <ArrowUpRight className="h-3 w-3" />
+                                          </a>
+                                        ) : (
+                                          <span>Port #{nb.local_port}</span>
+                                        )}
+                                      </td>
+                                      <td className="py-2 font-sans font-semibold text-white">
+                                        {nb.neighbor_name}
+                                      </td>
+                                      <td className="py-2 text-sky-400">{nb.neighbor_port}</td>
+                                      <td className="py-2 font-sans text-slate-400">
+                                        {nb.neighbor_descr}
+                                      </td>
+                                    </tr>
+                                  );
+                                },
                               )}
                             </tbody>
                           </table>
@@ -11961,11 +13288,33 @@ export const App: React.FC = () => {
                           {detailIfIndex === 0
                             ? detailProfileType === "ups"
                               ? "Management card network port traffic & link status (UPS power, battery, and runtime trends are shown above)."
-                              : "Showing total aggregated inbound & outbound traffic across all ports/interfaces on this device. Click any interface row below to inspect an individual port."
+                              : "Showing total aggregated inbound & outbound traffic across all ports/interfaces on this device. Click any port row below to open its dedicated Port Telemetry Page."
                             : "Showing traffic for selected port. Click 'All Ports Combined (Overview)' to return to total device traffic."}
                         </p>
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
+                        {detailIfIndex > 0 && deviceDetail && (
+                          <a
+                            href={getPortHref(
+                              deviceDetail.ip_address,
+                              detailIfIndex,
+                              deviceDetail.device_id,
+                            )}
+                            onClick={(e) => {
+                              if (isModifiedClick(e)) return;
+                              e.preventDefault();
+                              openPortPage(
+                                deviceDetail.ip_address,
+                                detailIfIndex,
+                                deviceDetail.device_id,
+                              );
+                            }}
+                            className="flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-sky-500/25"
+                          >
+                            <span>Open Port Page</span>
+                            <ArrowUpRight className="h-3.5 w-3.5" />
+                          </a>
+                        )}
                         <button
                           type="button"
                           onClick={() => setDetailIfIndex(0)}
@@ -12025,16 +13374,41 @@ export const App: React.FC = () => {
                             <tr
                               key={intf.if_index}
                               onClick={() =>
-                                setDetailIfIndex(
-                                  detailIfIndex === intf.if_index ? 0 : intf.if_index,
+                                openPortPage(
+                                  deviceDetail.ip_address,
+                                  intf.if_index,
+                                  deviceDetail.device_id,
                                 )
                               }
-                              className={`cursor-pointer hover:bg-slate-800/40 ${
+                              title={`Open Port #${intf.if_index} (${intf.if_name}) telemetry page`}
+                              className={`group cursor-pointer hover:bg-slate-800/40 ${
                                 detailIfIndex === intf.if_index ? "bg-slate-800/60" : ""
                               }`}
                             >
                               <td className="py-2.5 text-slate-400">#{intf.if_index}</td>
-                              <td className="py-2.5 font-semibold text-white">{intf.if_name}</td>
+                              <td className="py-2.5 font-semibold text-white">
+                                <a
+                                  href={getPortHref(
+                                    deviceDetail.ip_address,
+                                    intf.if_index,
+                                    deviceDetail.device_id,
+                                  )}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (isModifiedClick(e)) return;
+                                    e.preventDefault();
+                                    openPortPage(
+                                      deviceDetail.ip_address,
+                                      intf.if_index,
+                                      deviceDetail.device_id,
+                                    );
+                                  }}
+                                  className="inline-flex items-center gap-1 text-sky-300 underline decoration-sky-500/40 underline-offset-2 group-hover:text-sky-200"
+                                >
+                                  <span>{intf.if_name}</span>
+                                  <ArrowUpRight className="h-3 w-3 opacity-70 transition group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
+                                </a>
+                              </td>
                               <td className="py-2.5 font-sans text-slate-400">
                                 {intf.if_alias || intf.if_descr || "—"}
                               </td>
@@ -12592,8 +13966,9 @@ export const App: React.FC = () => {
                       .map((intf) => (
                         <tr
                           key={`${intf.device_ip}-${intf.if_index}`}
-                          onClick={() => openDevicePage(intf.device_ip, intf.device_id)}
-                          className="cursor-pointer hover:bg-slate-800/40"
+                          onClick={() => openPortPage(intf.device_ip, intf.if_index, intf.device_id)}
+                          title={`Open Port #${intf.if_index} (${intf.if_name}) on ${intf.device_ip}`}
+                          className="group cursor-pointer hover:bg-slate-800/40"
                         >
                           <td className="py-2.5 text-emerald-400 underline">
                             <a
@@ -12610,7 +13985,21 @@ export const App: React.FC = () => {
                             </a>
                           </td>
                           <td className="py-2.5 text-slate-400">#{intf.if_index}</td>
-                          <td className="py-2.5 font-semibold text-white">{intf.if_name}</td>
+                          <td className="py-2.5 font-semibold text-white">
+                            <a
+                              href={getPortHref(intf.device_ip, intf.if_index, intf.device_id)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (isModifiedClick(e)) return;
+                                e.preventDefault();
+                                openPortPage(intf.device_ip, intf.if_index, intf.device_id);
+                              }}
+                              className="inline-flex items-center gap-1 text-sky-300 underline decoration-sky-500/40 underline-offset-2 group-hover:text-sky-200"
+                            >
+                              <span>{intf.if_name}</span>
+                              <ArrowUpRight className="h-3 w-3 opacity-70 transition group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
+                            </a>
+                          </td>
                           <td className="py-2.5 font-sans text-slate-400">
                             {intf.if_alias || intf.if_descr || "—"}
                           </td>

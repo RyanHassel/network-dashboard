@@ -203,6 +203,18 @@ CREATE TABLE IF NOT EXISTS icmp_metrics_raw (
 
 CREATE INDEX IF NOT EXISTS idx_icmp_metrics_raw_dev_time
     ON icmp_metrics_raw (device_ip, time DESC);
+
+-- Extend snmp_metrics_raw with per-port packet counters, PPS rates, and error/discard deltas
+ALTER TABLE snmp_metrics_raw ADD COLUMN IF NOT EXISTS in_ucast_pkts BIGINT DEFAULT 0;
+ALTER TABLE snmp_metrics_raw ADD COLUMN IF NOT EXISTS out_ucast_pkts BIGINT DEFAULT 0;
+ALTER TABLE snmp_metrics_raw ADD COLUMN IF NOT EXISTS in_non_ucast_pkts BIGINT DEFAULT 0;
+ALTER TABLE snmp_metrics_raw ADD COLUMN IF NOT EXISTS out_non_ucast_pkts BIGINT DEFAULT 0;
+ALTER TABLE snmp_metrics_raw ADD COLUMN IF NOT EXISTS in_pps DOUBLE PRECISION DEFAULT 0;
+ALTER TABLE snmp_metrics_raw ADD COLUMN IF NOT EXISTS out_pps DOUBLE PRECISION DEFAULT 0;
+ALTER TABLE snmp_metrics_raw ADD COLUMN IF NOT EXISTS in_errors_delta BIGINT DEFAULT 0;
+ALTER TABLE snmp_metrics_raw ADD COLUMN IF NOT EXISTS out_errors_delta BIGINT DEFAULT 0;
+ALTER TABLE snmp_metrics_raw ADD COLUMN IF NOT EXISTS in_discards_delta BIGINT DEFAULT 0;
+ALTER TABLE snmp_metrics_raw ADD COLUMN IF NOT EXISTS out_discards_delta BIGINT DEFAULT 0;
 """
 
 
