@@ -3772,8 +3772,6 @@ export const App: React.FC = () => {
   const portDetailRangeRef = useRef<string>(portDetailRange);
   portDetailRangeRef.current = portDetailRange;
   const portDetailReqIdRef = useRef<number>(0);
-  const [portBwScaleMode, setPortBwScaleMode] = useState<"auto" | "link">("auto");
-  const [portUtilScaleMode, setPortUtilScaleMode] = useState<"auto" | "full">("auto");
   const [portPktMode, setPortPktMode] = useState<"pps" | "count">("pps");
   const [portPollingNow, setPortPollingNow] = useState(false);
   const [devSetName, setDevSetName] = useState("");
@@ -3807,13 +3805,6 @@ export const App: React.FC = () => {
   // Domain Telemetry State
   const [overview, setOverview] = useState<OverviewPayload | null>(null);
   const [overviewGraphMode, setOverviewGraphMode] = useState<OverviewRangeKey>("live");
-  const [overviewScaleMode, setOverviewScaleMode] = useState<"auto" | "isp">(() => {
-    try {
-      return localStorage.getItem("netdash_overview_scale_mode") === "isp" ? "isp" : "auto";
-    } catch {
-      return "auto";
-    }
-  });
   const [liveTrafficSeries, setLiveTrafficSeries] = useState<LiveTrafficSample[]>([]);
   const [overviewHistorySeries, setOverviewHistorySeries] = useState<
     Array<{ time: string; rx_bps: number; tx_bps: number; latency_ms: number }>
@@ -3852,7 +3843,6 @@ export const App: React.FC = () => {
   const [systemHistoryRange, setSystemHistoryRange] = useState<
     "1h" | "6h" | "24h" | "7d" | "30d" | "1y" | "all"
   >("24h");
-  const [systemScaleMode, setSystemScaleMode] = useState<"auto" | "full">("auto");
   const [cpuGraphMode, setCpuGraphMode] = useState<"cores" | "avg">("cores");
   const [selectedStorageMount, setSelectedStorageMount] = useState<string>("__all__");
   const [icmpHistory, setIcmpHistory] = useState<ICMPHistoryPoint[]>([]);
@@ -4468,18 +4458,6 @@ export const App: React.FC = () => {
 
   const navigateToTab = (tab: TabKey) => {
     navigateToPath(TAB_PATHS[tab]);
-  };
-
-  const toggleOverviewScaleMode = () => {
-    setOverviewScaleMode((prev) => {
-      const next = prev === "auto" ? "isp" : "auto";
-      try {
-        localStorage.setItem("netdash_overview_scale_mode", next);
-      } catch {
-        // ignore
-      }
-      return next;
-    });
   };
 
   const openDevicePage = (ip: string, deviceId?: number | null) => {
@@ -6284,7 +6262,6 @@ export const App: React.FC = () => {
     Number(ispConfig?.upload_mbps ?? 0),
   );
   const ispCeilingBps = ispCeilingMbps > 0 ? ispCeilingMbps * 1_000_000 : null;
-  const overviewFixedMaxBps = overviewScaleMode === "isp" ? ispCeilingBps : null;
   const isLiveOverview = overviewGraphMode === "live" && liveTrafficSeries.length >= 2;
   const activeOverviewSeries =
     overviewGraphMode === "live"
@@ -6724,11 +6701,6 @@ export const App: React.FC = () => {
     (deviceDetail?.snmp_system != null ||
       deviceDetail?.unifi_device != null ||
       systemHistory.length > 0);
-  const computePctAxisMax = (values: number[]) => {
-    if (systemScaleMode === "full") return 100;
-    const peak = Math.max(0, ...values);
-    return Math.min(100, Math.max(12, Math.ceil((peak * 1.25) / 4) * 4));
-  };
 
   return (
     <div className="min-h-screen bg-[#090D16] text-slate-100">
@@ -8276,20 +8248,6 @@ export const App: React.FC = () => {
                       ? `Source: ${overviewGraphSource?.summary || "Custom"}`
                       : "Source: Auto"}
                   </a>
-                  <button
-                    type="button"
-                    onClick={toggleOverviewScaleMode}
-                    className={`rounded border px-2 py-0.5 font-mono-tabular text-[11px] transition ${
-                      overviewScaleMode === "auto"
-                        ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:border-emerald-400/60"
-                        : "border-sky-500/40 bg-sky-500/10 text-sky-300 hover:border-sky-400/60"
-                    }`}
-                    title="Toggle between dynamic auto-scaled Y-axis (highlights live traffic fluctuations) and fixed ISP ceiling scaling"
-                  >
-                    {overviewScaleMode === "auto" || !ispCeilingBps
-                      ? "Scale: Auto"
-                      : `Scale: ISP (${ispCeilingMbps} Mbps)`}
-                  </button>
                   <a
                     href="/settings"
                     onClick={(e) => {
@@ -8337,7 +8295,7 @@ export const App: React.FC = () => {
               </div>
               <DualAreaSparkChart
                 showYAxis={true}
-                fixedMaxBps={overviewFixedMaxBps}
+                fixedMaxBps={ispCeilingBps}
                 liveMode={isLiveOverview}
                 liveWindowMs={120_000}
                 windowMs={
@@ -9467,31 +9425,10 @@ export const App: React.FC = () => {
                             <span className="font-mono-tabular text-sky-400">{formatBps(pSum?.avg_out_bps)}</span> OUT
                           </p>
                         </div>
-                        {pInfo.if_speed_bps > 0 && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setPortBwScaleMode((prev) => (prev === "auto" ? "link" : "auto"))
-                            }
-                            className={`rounded border px-2 py-0.5 font-mono-tabular text-[11px] transition ${
-                              portBwScaleMode === "link"
-                                ? "border-sky-500/40 bg-sky-500/15 text-sky-300"
-                                : "border-slate-700 bg-[#090D16] text-slate-300 hover:bg-slate-800"
-                            }`}
-                          >
-                            {portBwScaleMode === "link"
-                              ? `Scale: ${formatBps(pInfo.if_speed_bps)}`
-                              : "Scale: Auto"}
-                          </button>
-                        )}
                       </div>
                       <DualAreaSparkChart
                         showYAxis={true}
-                        fixedMaxBps={
-                          portBwScaleMode === "link" && pInfo.if_speed_bps > 0
-                            ? pInfo.if_speed_bps
-                            : null
-                        }
+                        fixedMaxBps={pInfo.if_speed_bps > 0 ? pInfo.if_speed_bps : null}
                         windowMs={rangeKeyToWindowMs(portDetailRange)}
                         points={portSeries.map((pt) => ({
                           label: pt.time,
@@ -9514,23 +9451,10 @@ export const App: React.FC = () => {
                             <span className="font-mono-tabular text-sky-400">{pSum?.peak_out_util_pct.toFixed(2)}%</span> OUT
                           </p>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setPortUtilScaleMode((prev) => (prev === "auto" ? "full" : "auto"))
-                          }
-                          className={`rounded border px-2 py-0.5 font-mono-tabular text-[11px] transition ${
-                            portUtilScaleMode === "full"
-                              ? "border-sky-500/40 bg-sky-500/15 text-sky-300"
-                              : "border-slate-700 bg-[#090D16] text-slate-300 hover:bg-slate-800"
-                          }`}
-                        >
-                          {portUtilScaleMode === "full" ? "Scale: 0–100%" : "Scale: Auto"}
-                        </button>
                       </div>
                       <DualAreaSparkChart
                         showYAxis={true}
-                        fixedMaxBps={portUtilScaleMode === "full" ? 100 : null}
+                        fixedMaxBps={100}
                         windowMs={rangeKeyToWindowMs(portDetailRange)}
                         primaryLabel="Inbound Util"
                         secondaryLabel="Outbound Util"
@@ -9538,7 +9462,7 @@ export const App: React.FC = () => {
                         secondaryShortLabel="Out Util"
                         yAxisLabel="%"
                         formatValue={(v) => `${v.toFixed(2)}%`}
-                        formatAxisTick={(v) => `${v >= 10 ? v.toFixed(0) : v.toFixed(1)}%`}
+                        formatAxisTick={(v) => `${Math.round(v)}%`}
                         points={portSeries.map((pt) => ({
                           label: pt.time,
                           inVal: pt.in_util_pct,
@@ -12705,17 +12629,6 @@ export const App: React.FC = () => {
                     })
                     .filter((x): x is { label: string; inVal: number; outVal: number } => x !== null);
 
-                  const cpuMaxY = computePctAxisMax(
-                    useMultiCoreCpu
-                      ? [
-                          ...cpuPrimaryChartPts.map((p) => p.inVal),
-                          ...(cpuExtraSeries || []).flatMap((s) => s.points.map((p) => p.val)),
-                        ]
-                      : cpuChartPts.map((p) => p.inVal),
-                  );
-                  const memMaxY = computePctAxisMax(memChartPts.map((p) => p.inVal));
-                  const storageMaxY = computePctAxisMax(storageChartPts.map((p) => p.inVal));
-
                   const latestSysPt =
                     systemHistory.length > 0 ? systemHistory[systemHistory.length - 1] : null;
                   const selectedLiveVol =
@@ -12769,31 +12682,6 @@ export const App: React.FC = () => {
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2">
-                          <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-[#090D16] p-1">
-                            <button
-                              type="button"
-                              onClick={() => setSystemScaleMode("auto")}
-                              className={`rounded px-2.5 py-1 text-xs font-medium transition ${
-                                systemScaleMode === "auto"
-                                  ? "bg-sky-600 text-white"
-                                  : "text-slate-400 hover:text-slate-200"
-                              }`}
-                            >
-                              Auto Scale
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setSystemScaleMode("full")}
-                              className={`rounded px-2.5 py-1 font-mono-tabular text-xs font-medium transition ${
-                                systemScaleMode === "full"
-                                  ? "bg-sky-600 text-white"
-                                  : "text-slate-400 hover:text-slate-200"
-                              }`}
-                            >
-                              0–100%
-                            </button>
-                          </div>
-
                           <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-[#090D16] p-1">
                             {(["1h", "6h", "24h", "7d", "30d", "1y", "all"] as const).map((rk) => (
                               <button
@@ -12869,7 +12757,7 @@ export const App: React.FC = () => {
                             showYAxis
                             hideSecondary
                             windowMs={rangeKeyToWindowMs(systemHistoryRange)}
-                            fixedMaxBps={cpuMaxY}
+                            fixedMaxBps={100}
                             primaryLabel={cpuPrimaryCoreName}
                             primaryShortLabel={cpuPrimaryShortName}
                             primaryColor={CPU_CORE_COLORS[0]}
@@ -12907,7 +12795,7 @@ export const App: React.FC = () => {
                             showYAxis
                             hideSecondary
                             windowMs={rangeKeyToWindowMs(systemHistoryRange)}
-                            fixedMaxBps={memMaxY}
+                            fixedMaxBps={100}
                             primaryLabel="Memory Usage (%)"
                             primaryShortLabel="RAM"
                             primaryColor="#38BDF8"
@@ -12982,7 +12870,7 @@ export const App: React.FC = () => {
                             showYAxis
                             hideSecondary
                             windowMs={rangeKeyToWindowMs(systemHistoryRange)}
-                            fixedMaxBps={storageMaxY}
+                            fixedMaxBps={100}
                             primaryLabel={
                               activeStorageMount === "__all__"
                                 ? "Storage Usage (%)"
@@ -13384,6 +13272,12 @@ export const App: React.FC = () => {
 
                     <DualAreaSparkChart
                       windowMs={rangeKeyToWindowMs(detailTrendRange)}
+                      fixedMaxBps={
+                        detailIfIndex > 0
+                          ? deviceDetail.snmp_interfaces.find((i) => i.if_index === detailIfIndex)
+                              ?.if_speed_bps || null
+                          : null
+                      }
                       points={detailTrendSeries.map((pt) => ({
                         label: pt.time,
                         inVal: pt.avg_in_bps,
@@ -15256,13 +15150,13 @@ export const App: React.FC = () => {
                   <p className="mt-0.5 text-xs text-slate-400">
                     Set your provisioned ISP bandwidth in Mbps to lock the Overview traffic graph
                     Y-axis from <span className="font-mono-tabular text-slate-300">0</span> to your
-                    configured ceiling (set 0 for auto-scaling).
+                    configured ceiling (set 0 for no fixed ceiling).
                   </p>
                 </div>
                 <span className="rounded border border-slate-700 bg-[#090D16] px-2.5 py-1 font-mono-tabular text-xs text-emerald-400">
                   {ispCeilingMbps > 0
                     ? `Ceiling: ${ispCeilingMbps} Mbps`
-                    : "Auto Scale"}
+                    : "No Ceiling"}
                 </span>
               </div>
 
