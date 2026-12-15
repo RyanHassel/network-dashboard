@@ -8571,82 +8571,7 @@ export const App: React.FC = () => {
         {/* ==================== VIEW 1: OVERVIEW ==================== */}
         {activeTab === "pulse" && (
           <>
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-              <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
-                <div className="flex items-center justify-between text-xs text-slate-400">
-                  <span>Discovered Network Devices</span>
-                  <Monitor className="h-4 w-4 text-emerald-400" />
-                </div>
-                <div className="mt-3 flex items-baseline justify-between font-mono-tabular">
-                  <div>
-                    <div className="text-lg font-semibold text-white">
-                      {allDevices.filter((d) => d.is_online).length} Online
-                    </div>
-                    <div className="text-xs text-slate-400">
-                      {allDevices.length} Total Discovered
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
-                <div className="flex items-center justify-between text-xs text-slate-400">
-                  <span>Polled SNMP Hosts</span>
-                  <Server className="h-4 w-4 text-sky-400" />
-                </div>
-                <div className="mt-3 flex items-baseline justify-between font-mono-tabular">
-                  <div>
-                    <div className="text-lg font-semibold text-white">
-                      {overview?.snmp_devices?.filter((d) => d.is_reachable).length || 0} /{" "}
-                      {config?.snmp_targets?.length || 0}
-                    </div>
-                    <div className="text-xs text-slate-400">Reachable SNMP Targets</div>
-                  </div>
-                </div>
-              </div>
-
-              <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
-                <div className="flex items-center justify-between text-xs text-slate-400">
-                  <span>Searched Subnets</span>
-                  <Network className="h-4 w-4 text-amber-400" />
-                </div>
-                <div className="mt-3 flex items-baseline justify-between font-mono-tabular">
-                  <div>
-                    <div className="text-lg font-semibold text-white">
-                      {config?.subnets?.length || 0} Subnets
-                    </div>
-                    <div className="text-xs text-slate-400">
-                      {overview?.scanner_summary?.online_hosts || 0} Active IPs
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
-                <div className="flex items-center justify-between text-xs text-slate-400">
-                  <span>Syslog Stream (24h)</span>
-                  <ShieldCheck className="h-4 w-4 text-emerald-400" />
-                </div>
-                <div className="mt-3 flex items-baseline justify-between font-mono-tabular">
-                  <div>
-                    <div className="text-lg font-semibold text-white">
-                      {overview?.syslog_summary?.total_24h || 0}
-                    </div>
-                    <div className="text-xs text-slate-400">Ingested Events</div>
-                  </div>
-                  <div className="text-right text-xs">
-                    <div className="text-rose-400">
-                      {overview?.syslog_summary?.errors_24h || 0} Errors
-                    </div>
-                    <div className="text-amber-400">
-                      {overview?.syslog_summary?.warnings_24h || 0} Warnings
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Network Throughput Overview Graph with Live Streaming, ISP Scaling & Multi-Range Axis */}
+            {/* Network Throughput Overview Graph with Live Streaming & Multi-Range Axis */}
             <div className="rounded-xl border border-slate-800 bg-[#111827] p-5">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
                 <div>
@@ -15446,6 +15371,8 @@ export const App: React.FC = () => {
                 onClick={() => {
                   fetchServerInfo(true);
                   fetchScanner();
+                  fetchOverview();
+                  fetchAllDevices();
                 }}
                 disabled={loadingServerInfo}
                 className="flex items-center gap-1.5 rounded-md border border-slate-700 bg-[#090D16] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
@@ -15461,6 +15388,7 @@ export const App: React.FC = () => {
                 Sections:
               </span>
               {[
+                { id: "settings-network-summary", label: "Network Summary" },
                 { id: "settings-updates", label: "Software Updates" },
                 { id: "settings-isp", label: "ISP Speed" },
                 { id: "settings-overview-graph", label: "Overview Graph" },
@@ -15498,6 +15426,85 @@ export const App: React.FC = () => {
                 </button>
               </div>
             )}
+
+            {/* 0. Network Summary KPI Strip */}
+            <div
+              id="settings-network-summary"
+              className="scroll-mt-24 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4"
+            >
+              <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
+                <div className="flex items-center justify-between text-xs text-slate-400">
+                  <span>Discovered Network Devices</span>
+                  <Monitor className="h-4 w-4 text-emerald-400" />
+                </div>
+                <div className="mt-3 flex items-baseline justify-between font-mono-tabular">
+                  <div>
+                    <div className="text-lg font-semibold text-white">
+                      {allDevices.filter((d) => d.is_online).length} Online
+                    </div>
+                    <div className="text-xs text-slate-400">
+                      {allDevices.length} Total Discovered
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
+                <div className="flex items-center justify-between text-xs text-slate-400">
+                  <span>Polled SNMP Hosts</span>
+                  <Server className="h-4 w-4 text-sky-400" />
+                </div>
+                <div className="mt-3 flex items-baseline justify-between font-mono-tabular">
+                  <div>
+                    <div className="text-lg font-semibold text-white">
+                      {overview?.snmp_devices?.filter((d) => d.is_reachable).length || 0} /{" "}
+                      {config?.snmp_targets?.length || 0}
+                    </div>
+                    <div className="text-xs text-slate-400">Reachable SNMP Targets</div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
+                <div className="flex items-center justify-between text-xs text-slate-400">
+                  <span>Searched Subnets</span>
+                  <Network className="h-4 w-4 text-amber-400" />
+                </div>
+                <div className="mt-3 flex items-baseline justify-between font-mono-tabular">
+                  <div>
+                    <div className="text-lg font-semibold text-white">
+                      {config?.subnets?.length || 0} Subnets
+                    </div>
+                    <div className="text-xs text-slate-400">
+                      {overview?.scanner_summary?.online_hosts || 0} Active IPs
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
+                <div className="flex items-center justify-between text-xs text-slate-400">
+                  <span>Syslog Stream (24h)</span>
+                  <ShieldCheck className="h-4 w-4 text-emerald-400" />
+                </div>
+                <div className="mt-3 flex items-baseline justify-between font-mono-tabular">
+                  <div>
+                    <div className="text-lg font-semibold text-white">
+                      {overview?.syslog_summary?.total_24h || 0}
+                    </div>
+                    <div className="text-xs text-slate-400">Ingested Events</div>
+                  </div>
+                  <div className="text-right text-xs">
+                    <div className="text-rose-400">
+                      {overview?.syslog_summary?.errors_24h || 0} Errors
+                    </div>
+                    <div className="text-amber-400">
+                      {overview?.syslog_summary?.warnings_24h || 0} Warnings
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
 
             {/* 1. Software Updates Panel */}
             <div
