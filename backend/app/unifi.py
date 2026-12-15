@@ -491,6 +491,7 @@ class UniFiCollector:
         total_rx_bps = 0.0
         total_tx_bps = 0.0
         latency_ms = 0.0
+        active_clients = 0
         responded = 0
 
         for ctrl in controllers:
@@ -518,9 +519,12 @@ class UniFiCollector:
             }
             wan_sub = subsystems.get("wan", {})
             www_sub = subsystems.get("www", {})
+            lan_sub = subsystems.get("lan", {})
+            wlan_sub = subsystems.get("wlan", {})
 
             total_rx_bps += _safe_float(wan_sub.get("rx_bytes-r")) * 8.0
             total_tx_bps += _safe_float(wan_sub.get("tx_bytes-r")) * 8.0
+            active_clients += _safe_int(lan_sub.get("num_user")) + _safe_int(wlan_sub.get("num_user"))
             lat = _safe_float(www_sub.get("latency", wan_sub.get("latency")))
             if lat > 0.0 and latency_ms == 0.0:
                 latency_ms = lat
@@ -534,6 +538,7 @@ class UniFiCollector:
             "rx_bps": round(total_rx_bps, 1),
             "tx_bps": round(total_tx_bps, 1),
             "latency_ms": round(latency_ms, 2),
+            "active_clients": active_clients,
             "source": "unifi",
             "device_count": responded,
         }

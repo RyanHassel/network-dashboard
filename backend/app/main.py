@@ -2884,7 +2884,15 @@ async def _query_overview_traffic_series(
             SELECT time_bucket('{sql_bucket}', time) AS bucket,
                    AVG(wan_rx_bps) AS rx_bps,
                    AVG(wan_tx_bps) AS tx_bps,
-                   AVG(wan_latency_ms) AS latency_ms
+                   AVG(wan_latency_ms) AS latency_ms,
+                   ROUND(
+                       AVG(
+                           GREATEST(
+                               COALESCE(active_wan_clients, 0),
+                               COALESCE(active_lan_clients, 0) + COALESCE(active_wlan_clients, 0)
+                           )
+                       )
+                   )::int AS active_clients
             FROM unifi_gateway_metrics
             WHERE time > NOW() - INTERVAL '{sql_interval}'
             GROUP BY bucket
@@ -3178,14 +3186,71 @@ async def _query_overview_traffic_series(
                 else:
                     wan_history = raw_rows
 
+    wan_rows = [dict(r) for r in wan_history]
+    if wan_rows and any(
+        r.get("active_clients") is None or float(r.get("latency_ms") or 0.0) <= 0.0
+        for r in wan_rows
+    ):
+        try:
+            overlay_rows = await conn.fetch(
+                f"""
+                SELECT time_bucket('{sql_bucket}', time) AS bucket,
+                       AVG(wan_latency_ms) AS latency_ms,
+                       ROUND(
+                           AVG(
+                               GREATEST(
+                                   COALESCE(active_wan_clients, 0),
+                                   COALESCE(active_lan_clients, 0) + COALESCE(active_wlan_clients, 0)
+                               )
+                           )
+                       )::int AS active_clients
+                FROM unifi_gateway_metrics
+                WHERE time > NOW() - INTERVAL '{sql_interval}'
+                GROUP BY bucket
+                ORDER BY bucket ASC
+                """
+            )
+        except Exception:
+            overlay_rows = []
+
+        if overlay_rows:
+            overlay_pts = [
+                (r["bucket"].timestamp(), r)
+                for r in overlay_rows
+                if r.get("bucket") is not None
+            ]
+            max_overlay_diff = max(float(bucket_sec) * 1.5, 600.0)
+            oi = 0
+            n_overlay = len(overlay_pts)
+            for row in wan_rows:
+                b_dt = row.get("bucket")
+                if b_dt is None:
+                    continue
+                target_ts = b_dt.timestamp()
+                while oi + 1 < n_overlay and overlay_pts[oi + 1][0] <= target_ts:
+                    oi += 1
+                best_row = overlay_pts[oi][1]
+                best_diff = abs(overlay_pts[oi][0] - target_ts)
+                if oi + 1 < n_overlay:
+                    next_diff = abs(overlay_pts[oi + 1][0] - target_ts)
+                    if next_diff < best_diff:
+                        best_diff = next_diff
+                        best_row = overlay_pts[oi + 1][1]
+                if best_diff <= max_overlay_diff:
+                    if row.get("active_clients") is None and best_row.get("active_clients") is not None:
+                        row["active_clients"] = int(best_row["active_clients"])
+                    if float(row.get("latency_ms") or 0.0) <= 0.0 and float(best_row.get("latency_ms") or 0.0) > 0.0:
+                        row["latency_ms"] = float(best_row["latency_ms"])
+
     series = [
         {
             "time": r["bucket"].isoformat(),
             "rx_bps": round(float(r["rx_bps"] or 0.0), 1),
             "tx_bps": round(float(r["tx_bps"] or 0.0), 1),
             "latency_ms": round(float(r["latency_ms"] or 0.0), 2),
+            "active_clients": int(r["active_clients"]) if r.get("active_clients") is not None else None,
         }
-        for r in wan_history
+        for r in wan_rows
     ]
     return series, rk
 

@@ -1699,6 +1699,7 @@ interface LiveTrafficSample {
   rx_bps: number;
   tx_bps: number;
   latency_ms?: number;
+  active_clients?: number | null;
   source?: string;
   device_count?: number;
 }
@@ -1710,6 +1711,7 @@ interface OverviewPayload {
     rx_bps: number;
     tx_bps: number;
     latency_ms: number;
+    active_clients?: number | null;
   }>;
   series_range?: string;
   isp_settings?: ISPSettings;
@@ -2167,7 +2169,14 @@ const DualAreaSparkChart: React.FC<{
   liveWindowMs?: number;
   windowMs?: number | null;
   showYAxis?: boolean;
+  yAxisPosition?: "left" | "right";
+  showVerticalGrid?: boolean;
+  plotHeightClass?: string;
+  areaOpacity?: number;
+  endLabelNow?: boolean;
   fixedMaxBps?: number | null;
+  clientBars?: Array<{ label: string; count: number }>;
+  latencySeries?: Array<{ label: string; ms: number }>;
   primaryLabel?: string;
   secondaryLabel?: string;
   primaryShortLabel?: string;
@@ -2195,7 +2204,14 @@ const DualAreaSparkChart: React.FC<{
   liveWindowMs = 120_000,
   windowMs = null,
   showYAxis = false,
+  yAxisPosition = "left",
+  showVerticalGrid = false,
+  plotHeightClass = "h-44",
+  areaOpacity = 1,
+  endLabelNow = false,
   fixedMaxBps = null,
+  clientBars,
+  latencySeries,
   primaryLabel = "Download (RX)",
   secondaryLabel = "Upload (TX)",
   primaryShortLabel = "Download",
@@ -2221,6 +2237,7 @@ const DualAreaSparkChart: React.FC<{
   const gradPrefix = rawId.replace(/[^a-zA-Z0-9_-]/g, "");
   const rxGradId = `rxGrad-${gradPrefix}`;
   const txGradId = `txGrad-${gradPrefix}`;
+  const clientPatternId = `clientDots-${gradPrefix}`;
   const clipId = `plotClip-${gradPrefix}`;
   const plotRef = useRef<HTMLDivElement | null>(null);
   const enteredAtRef = useRef<number>(0);
@@ -2247,6 +2264,9 @@ const DualAreaSparkChart: React.FC<{
     boxX: number;
     boxY: number;
     dropLossPct?: number;
+    clientCount?: number | null;
+    latencyMs?: number | null;
+    latencyYFrac?: number | null;
     extraVals?: Array<{ key: string; label: string; color: string; val: number; yFrac: number }>;
   } | null>(null);
 
@@ -2698,6 +2718,152 @@ const DualAreaSparkChart: React.FC<{
     });
   }
 
+  if (endLabelNow && axisLabels.length > 1 && (useLiveRender || useFixedWindow)) {
+    axisLabels[axisLabels.length - 1] = "Now";
+  }
+
+  const parsedClients = (clientBars || [])
+    .map((c) => ({ ts: new Date(c.label).getTime(), val: Math.max(0, c.count || 0) }))
+    .filter((c) => !Number.isNaN(c.ts))
+    .sort((a, b) => a.ts - b.ts);
+  const parsedLatency = (latencySeries || [])
+    .map((l) => ({ ts: new Date(l.label).getTime(), val: Math.max(0, l.ms || 0) }))
+    .filter((l) => !Number.isNaN(l.ts) && l.val > 0)
+    .sort((a, b) => a.ts - b.ts);
+
+  const overlayWinStart = useLiveRender
+    ? liveWindowStart
+    : useFixedWindow
+      ? fixedWindowStart
+      : points.length > 0
+        ? new Date(points[0].label).getTime()
+        : 0;
+  const overlayWinSpan = useLiveRender
+    ? liveWindowMs
+    : useFixedWindow
+      ? fixedWindowSpanMs
+      : spanMs;
+
+  let visibleClients: Array<{ x: number; val: number }> = [];
+  let visibleLatency: Array<{ x: number; val: number }> = [];
+  if (overlayWinSpan > 0 && !Number.isNaN(overlayWinStart)) {
+    const winEnd = overlayWinStart + overlayWinSpan;
+    if (parsedClients.length > 0) {
+      let cStart = parsedClients.findIndex((c) => c.ts >= overlayWinStart);
+      if (cStart === -1) {
+        if (parsedClients[parsedClients.length - 1].ts <= winEnd) {
+          cStart = parsedClients.length - 1;
+        }
+      } else if (cStart > 0) {
+        cStart -= 1;
+      }
+      if (cStart >= 0) {
+        visibleClients = parsedClients
+          .slice(cStart)
+          .filter((c) => c.ts <= winEnd + overlayWinSpan * 0.05)
+          .map((c) => ({
+            x: ((c.ts - overlayWinStart) / overlayWinSpan) * width,
+            val: c.val,
+          }));
+      }
+    }
+    if (parsedLatency.length > 0) {
+      let lStart = parsedLatency.findIndex((l) => l.ts >= overlayWinStart);
+      if (lStart === -1) {
+        if (parsedLatency[parsedLatency.length - 1].ts <= winEnd) {
+          lStart = parsedLatency.length - 1;
+        }
+      } else if (lStart > 0) {
+        lStart -= 1;
+      }
+      if (lStart >= 0) {
+        visibleLatency = parsedLatency
+          .slice(lStart)
+          .filter((l) => l.ts <= winEnd + overlayWinSpan * 0.05)
+          .map((l) => ({
+            x: ((l.ts - overlayWinStart) / overlayWinSpan) * width,
+            val: l.val,
+          }));
+      }
+    }
+  }
+
+  const hasClientOverlay = visibleClients.length > 0;
+  const hasLatencyOverlay = visibleLatency.length > 0;
+  const showLeftOverlayAxis = hasClientOverlay || hasLatencyOverlay;
+
+  const maxClientVal = visibleClients.reduce((m, c) => Math.max(m, c.val), 0);
+  const maxLatencyVal = visibleLatency.reduce((m, l) => Math.max(m, l.val), 0);
+  const rawLeftPeak = Math.max(maxClientVal, maxLatencyVal, 1);
+  const leftStep =
+    rawLeftPeak <= 20
+      ? Math.max(1, Math.ceil((rawLeftPeak * 1.2) / 4))
+      : Math.ceil((rawLeftPeak * 1.2) / 4 / 5) * 5;
+  const leftAxisMax = leftStep * 4;
+
+  const clientPts = visibleClients.map((c) => ({
+    x: c.x,
+    y: baselineY - (Math.min(Math.max(0, c.val), leftAxisMax) / leftAxisMax) * plotSpanY,
+    val: c.val,
+  }));
+  let clientAreaPath = "";
+  let clientTopPath = "";
+  if (clientPts.length > 0) {
+    const areaSegs: string[] = [];
+    const topSegs: string[] = [];
+    const nClients = clientPts.length;
+    let started = false;
+    let lastX1 = 0;
+    for (let i = 0; i < nClients; i++) {
+      const prevGap =
+        i > 0
+          ? (clientPts[i].x - clientPts[i - 1].x) / 2
+          : nClients > 1
+            ? (clientPts[1].x - clientPts[0].x) / 2
+            : 12;
+      const nextGap =
+        i < nClients - 1
+          ? (clientPts[i + 1].x - clientPts[i].x) / 2
+          : nClients > 1
+            ? (clientPts[i].x - clientPts[i - 1].x) / 2
+            : 12;
+      const x0 = Math.max(0, Math.min(width, clientPts[i].x - prevGap));
+      const x1 = Math.max(0, Math.min(width, clientPts[i].x + nextGap));
+      if (x1 <= x0) continue;
+      const yStr = clientPts[i].y.toFixed(2);
+      const x0Str = x0.toFixed(2);
+      const x1Str = x1.toFixed(2);
+      if (!started) {
+        areaSegs.push(`M ${x0Str} ${baselineY} L ${x0Str} ${yStr} L ${x1Str} ${yStr}`);
+        topSegs.push(`M ${x0Str} ${yStr} L ${x1Str} ${yStr}`);
+        started = true;
+      } else {
+        areaSegs.push(`L ${x0Str} ${yStr} L ${x1Str} ${yStr}`);
+        topSegs.push(`L ${x0Str} ${yStr} L ${x1Str} ${yStr}`);
+      }
+      lastX1 = x1;
+    }
+    if (started) {
+      areaSegs.push(`L ${lastX1.toFixed(2)} ${baselineY} Z`);
+      clientAreaPath = areaSegs.join(" ");
+      clientTopPath = topSegs.join(" ");
+    }
+  }
+
+  const latencyPts = visibleLatency.map((l) => ({
+    x: l.x,
+    y: baselineY - (Math.min(Math.max(0, l.val), leftAxisMax) / leftAxisMax) * plotSpanY,
+    val: l.val,
+  }));
+  let latencyLinePath = "";
+  if (latencyPts.length === 1) {
+    latencyLinePath = `M 0 ${latencyPts[0].y.toFixed(2)} L ${width} ${latencyPts[0].y.toFixed(2)}`;
+  } else if (latencyPts.length >= 2) {
+    latencyLinePath = latencyPts
+      .map((p, i) => `${i === 0 ? "M" : "L"} ${p.x.toFixed(2)} ${p.y.toFixed(2)}`)
+      .join(" ");
+  }
+
   if (dropMarkers && dropMarkers.length > 0 && (useLiveRender || useFixedWindow)) {
     const winStart = useLiveRender ? liveWindowStart : fixedWindowStart;
     const winSpan = useLiveRender ? liveWindowMs : fixedWindowSpanMs;
@@ -2838,13 +3004,58 @@ const DualAreaSparkChart: React.FC<{
     const outVal =
       outPts.length > 0 ? Math.max(0, ((baselineY - outY) / plotSpanY) * maxVal) : 0;
 
+    const hoverSvgX = ratio * width;
+    let clientCount: number | null = null;
+    if (clientPts.length > 0) {
+      let bestClient = clientPts[0];
+      let bestDist = Math.abs(bestClient.x - hoverSvgX);
+      for (let i = 1; i < clientPts.length; i++) {
+        const d = Math.abs(clientPts[i].x - hoverSvgX);
+        if (d < bestDist) {
+          bestDist = d;
+          bestClient = clientPts[i];
+        }
+      }
+      if (bestDist <= Math.max(24, width / Math.max(1, clientPts.length))) {
+        clientCount = Math.round(bestClient.val);
+      }
+    }
+
+    let latencyMs: number | null = null;
+    let latencyYFrac: number | null = null;
+    if (latencyPts.length === 1) {
+      latencyMs = latencyPts[0].val;
+      latencyYFrac = latencyPts[0].y / height;
+    } else if (latencyPts.length >= 2) {
+      if (
+        hoverSvgX >= latencyPts[0].x - 8 &&
+        hoverSvgX <= latencyPts[latencyPts.length - 1].x + 8
+      ) {
+        const clampedX = Math.min(
+          latencyPts[latencyPts.length - 1].x,
+          Math.max(latencyPts[0].x, hoverSvgX),
+        );
+        let idx = 0;
+        while (idx + 1 < latencyPts.length && latencyPts[idx + 1].x < clampedX) {
+          idx++;
+        }
+        const a = latencyPts[idx];
+        const b = latencyPts[Math.min(latencyPts.length - 1, idx + 1)];
+        const spanX = b.x - a.x;
+        const frac = spanX > 0.0001 ? Math.min(1, Math.max(0, (clampedX - a.x) / spanX)) : 0;
+        latencyMs = a.val + frac * (b.val - a.val);
+        latencyYFrac = (a.y + frac * (b.y - a.y)) / height;
+      }
+    }
+
     const highDensity = extraCurves.length >= 8;
     const tooltipW = highDensity ? 256 : extraCurves.length >= 3 ? 244 : 204;
+    const overlayRowsH = (clientCount != null ? 18 : 0) + (latencyMs != null ? 18 : 0);
     const tooltipH = highDensity
-      ? 148
+      ? 148 + overlayRowsH
       : extraCurves.length >= 3
-        ? Math.min(180, 56 + Math.ceil((1 + extraCurves.length) / 2) * 20)
-        : 82 + extraCurves.length * 18;
+        ? Math.min(180, 56 + Math.ceil((1 + extraCurves.length) / 2) * 20) + overlayRowsH
+        : 82 + extraCurves.length * 18 + overlayRowsH;
     const cursorX = ratio * rectW;
     const rightX = cursorX + 14;
     const leftX = cursorX - tooltipW - 14;
@@ -2868,6 +3079,9 @@ const DualAreaSparkChart: React.FC<{
       boxX,
       boxY,
       dropLossPct: matchedDrop?.lossPct,
+      clientCount,
+      latencyMs,
+      latencyYFrac,
       extraVals,
     };
   };
@@ -2923,6 +3137,12 @@ const DualAreaSparkChart: React.FC<{
   const formatDynamicBpsTick = (val: number): string => {
     if (!dynamicBpsScale) return formatTick(val);
     const scaled = val / dynamicBpsScale.divisor;
+    if (yAxisPosition === "right") {
+      const topScaled = maxVal / dynamicBpsScale.divisor;
+      if (topScaled >= 100) return Math.round(scaled).toString();
+      if (scaled <= 0) return "0.0";
+      return topScaled >= 10 ? scaled.toFixed(1) : scaled.toFixed(2);
+    }
     if (scaled <= 0) return "0";
     if (scaled >= 100) return Math.round(scaled).toString();
     if (scaled >= 10) return parseFloat(scaled.toFixed(1)).toString();
@@ -2930,15 +3150,26 @@ const DualAreaSparkChart: React.FC<{
   };
 
   const isHighDensityMulti = extraCurves.length > 7;
+  const hasSideAxes = showYAxis || showLeftOverlayAxis;
 
   return (
     <div className="relative w-full overflow-visible rounded-lg border border-slate-800/80 bg-[#0B101B] p-3">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          {showYAxis && (
-            <span className="w-14 text-right font-mono-tabular text-[11px] font-medium uppercase tracking-wider text-slate-500">
-              {effectiveYAxisLabel}
+          {showLeftOverlayAxis ? (
+            <span
+              className="flex w-10 items-center justify-end pr-2 text-slate-400"
+              title={hasClientOverlay ? "Active Clients & Latency (ms)" : "WAN Latency (ms)"}
+            >
+              {hasClientOverlay ? <Monitor className="h-3.5 w-3.5" /> : "ms"}
             </span>
+          ) : (
+            showYAxis &&
+            yAxisPosition === "left" && (
+              <span className="w-14 text-right font-mono-tabular text-[11px] font-medium uppercase tracking-wider text-slate-500">
+                {effectiveYAxisLabel}
+              </span>
+            )
           )}
           {isHighDensityMulti ? (
             <span className="flex items-center gap-2 text-slate-300">
@@ -2984,6 +3215,18 @@ const DualAreaSparkChart: React.FC<{
               ))}
             </>
           )}
+          {hasClientOverlay && (
+            <span className="flex items-center gap-1.5">
+              <span className="h-2 w-2 rounded-[2px] bg-slate-400/55 ring-1 ring-slate-400/50" />
+              Clients
+            </span>
+          )}
+          {hasLatencyOverlay && (
+            <span className="flex items-center gap-1.5">
+              <span className="inline-block w-3 border-t-2 border-dotted border-amber-400" />
+              Latency
+            </span>
+          )}
           {dropCoords.length > 0 && (
             <span className="flex items-center gap-1.5 text-rose-400">
               <span className="h-2.5 w-0.5 bg-red-500" />
@@ -2991,41 +3234,70 @@ const DualAreaSparkChart: React.FC<{
             </span>
           )}
         </div>
-        <span className="font-mono-tabular text-slate-300">
-          Peak: {hasVisibleSamples ? formatVal(observedPeakBps) : "—"}
-          {fixedMaxBps && fixedMaxBps > 0
-            ? isDefaultBps
-              ? ` / ${formatAxisMbps(fixedMaxBps)} Mbps`
-              : ` / ${formatVal(fixedMaxBps)}`
-            : ""}
-        </span>
+        <div className="flex items-center gap-2 font-mono-tabular text-slate-300">
+          <span>
+            Peak: {hasVisibleSamples ? formatVal(observedPeakBps) : "—"}
+            {fixedMaxBps && fixedMaxBps > 0
+              ? isDefaultBps
+                ? ` / ${formatAxisMbps(fixedMaxBps)} Mbps`
+                : ` / ${formatVal(fixedMaxBps)}`
+              : ""}
+          </span>
+          {showYAxis && yAxisPosition === "right" && (
+            <span className="w-14 pl-2 text-left text-[11px] font-medium text-slate-400">
+              {effectiveYAxisLabel}
+            </span>
+          )}
+        </div>
       </div>
 
-      <div className={showYAxis ? "flex items-stretch gap-2" : ""}>
-        {showYAxis && (
-          <div className="flex w-14 shrink-0 flex-col">
-            <div className="relative h-44 w-full select-none pr-1.5 text-right font-mono-tabular text-[11px] text-slate-400">
+      <div className={hasSideAxes ? "flex items-stretch gap-1.5" : ""}>
+        {showLeftOverlayAxis ? (
+          <div className="flex w-10 shrink-0 flex-col">
+            <div
+              className={`relative ${plotHeightClass} w-full select-none pr-2 text-right font-mono-tabular text-[11px] text-slate-400`}
+            >
               {[0, 0.25, 0.5, 0.75, 1].map((r) => (
                 <span
                   key={r}
                   style={{ top: `${((topPad + plotSpanY * r) / height) * 100}%` }}
-                  className="absolute right-1.5 -translate-y-1/2 leading-none"
+                  className="absolute right-2 -translate-y-1/2 leading-none"
                 >
-                  {formatDynamicBpsTick(r === 1 ? 0 : maxVal * (1 - r))}
+                  {Math.round(r === 1 ? 0 : leftAxisMax * (1 - r))}
                 </span>
               ))}
             </div>
             <div className="mt-1 pt-1.5" aria-hidden="true" />
           </div>
+        ) : (
+          showYAxis &&
+          yAxisPosition === "left" && (
+            <div className="flex w-14 shrink-0 flex-col">
+              <div
+                className={`relative ${plotHeightClass} w-full select-none pr-1.5 text-right font-mono-tabular text-[11px] text-slate-400`}
+              >
+                {[0, 0.25, 0.5, 0.75, 1].map((r) => (
+                  <span
+                    key={r}
+                    style={{ top: `${((topPad + plotSpanY * r) / height) * 100}%` }}
+                    className="absolute right-1.5 -translate-y-1/2 leading-none"
+                  >
+                    {formatDynamicBpsTick(r === 1 ? 0 : maxVal * (1 - r))}
+                  </span>
+                ))}
+              </div>
+              <div className="mt-1 pt-1.5" aria-hidden="true" />
+            </div>
+          )
         )}
 
-        <div className={showYAxis ? "min-w-0 flex-1" : "w-full"}>
+        <div className={hasSideAxes ? "min-w-0 flex-1" : "w-full"}>
           <div
             ref={plotRef}
             onPointerEnter={(e) => updateHoverFromEvent(e, true)}
             onPointerMove={(e) => updateHoverFromEvent(e, false)}
             onPointerLeave={handlePointerLeave}
-            className="relative h-44 w-full cursor-crosshair select-none touch-none"
+            className={`relative ${plotHeightClass} w-full cursor-crosshair select-none touch-none`}
           >
             <svg
               viewBox={`0 0 ${width} ${height}`}
@@ -3034,29 +3306,82 @@ const DualAreaSparkChart: React.FC<{
             >
               <defs>
                 <linearGradient id={rxGradId} x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor={primaryColor} stopOpacity="0.32" />
+                  <stop
+                    offset="0%"
+                    stopColor={primaryColor}
+                    stopOpacity={(0.32 * areaOpacity).toFixed(3)}
+                  />
                   <stop offset="100%" stopColor={primaryColor} stopOpacity="0.0" />
                 </linearGradient>
                 <linearGradient id={txGradId} x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor={secondaryColor} stopOpacity="0.26" />
+                  <stop
+                    offset="0%"
+                    stopColor={secondaryColor}
+                    stopOpacity={(0.26 * areaOpacity).toFixed(3)}
+                  />
                   <stop offset="100%" stopColor={secondaryColor} stopOpacity="0.0" />
                 </linearGradient>
+                <pattern
+                  id={clientPatternId}
+                  width="4"
+                  height="4"
+                  patternUnits="userSpaceOnUse"
+                >
+                  <rect
+                    x="0.5"
+                    y="0.5"
+                    width="1.6"
+                    height="1.6"
+                    rx="0.4"
+                    fill="#94A3B8"
+                    fillOpacity="0.34"
+                  />
+                </pattern>
                 <clipPath id={clipId}>
                   <rect x={0} y={0} width={width} height={height} />
                 </clipPath>
               </defs>
-              {(showYAxis ? [0, 0.25, 0.5, 0.75] : [0.25, 0.5, 0.75]).map((r) => (
-                <line
-                  key={r}
-                  x1={0}
-                  y1={topPad + plotSpanY * r}
-                  x2={width}
-                  y2={topPad + plotSpanY * r}
-                  stroke="#1E293B"
-                  strokeDasharray="4 4"
-                  strokeWidth="1"
-                />
-              ))}
+              {showVerticalGrid ? (
+                <>
+                  {[0, 0.25, 0.5, 0.75].map((r) => (
+                    <line
+                      key={`h-${r}`}
+                      x1={0}
+                      y1={topPad + plotSpanY * r}
+                      x2={width}
+                      y2={topPad + plotSpanY * r}
+                      stroke="#1E293B"
+                      strokeOpacity="0.8"
+                      strokeWidth="1"
+                    />
+                  ))}
+                  {[0, ...tickXPositions, width].map((x, idx) => (
+                    <line
+                      key={`v-${idx}`}
+                      x1={x}
+                      y1={topPad}
+                      x2={x}
+                      y2={baselineY}
+                      stroke="#1E293B"
+                      strokeOpacity="0.65"
+                      strokeWidth="1"
+                    />
+                  ))}
+                </>
+              ) : (
+                (showYAxis ? [0, 0.25, 0.5, 0.75] : [0.25, 0.5, 0.75]).map((r) => (
+                  <line
+                    key={r}
+                    x1={0}
+                    y1={topPad + plotSpanY * r}
+                    x2={width}
+                    y2={topPad + plotSpanY * r}
+                    stroke="#1E293B"
+                    strokeDasharray="4 4"
+                    strokeWidth="1"
+                  />
+                ))
+              )}
               <line
                 x1={0}
                 y1={baselineY}
@@ -3077,6 +3402,19 @@ const DualAreaSparkChart: React.FC<{
                 />
               ))}
               <g clipPath={`url(#${clipId})`}>
+                {clientAreaPath && (
+                  <path d={clientAreaPath} fill={`url(#${clientPatternId})`} />
+                )}
+                {clientTopPath && (
+                  <path
+                    d={clientTopPath}
+                    fill="none"
+                    stroke="#64748B"
+                    strokeOpacity="0.35"
+                    strokeWidth="1"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                )}
                 {dropCoords.map((dm, idx) => (
                   <line
                     key={`drop-${idx}`}
@@ -3094,6 +3432,17 @@ const DualAreaSparkChart: React.FC<{
                 )}
                 {!hideSecondary && outSpline.areaPath && extraCurves.length === 0 && (
                   <path d={outSpline.areaPath} fill={`url(#${txGradId})`} />
+                )}
+                {latencyLinePath && (
+                  <path
+                    d={latencyLinePath}
+                    fill="none"
+                    stroke="#EAB308"
+                    strokeWidth="1.6"
+                    strokeDasharray="2 4"
+                    strokeLinecap="round"
+                    vectorEffect="non-scaling-stroke"
+                  />
                 )}
                 {inSpline.linePath && (
                   <path
@@ -3277,6 +3626,21 @@ const DualAreaSparkChart: React.FC<{
                             }}
                           />
                         )}
+                        {displayedHover.latencyYFrac != null && (
+                          <div
+                            className="pointer-events-none absolute h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full ring-2 ring-[#0B101B] motion-reduce:transition-none"
+                            style={{
+                              backgroundColor: "#EAB308",
+                              boxShadow: "0 0 8px #EAB308",
+                              left: `${(displayedHover.ratio * 100).toFixed(3)}%`,
+                              top: `${(displayedHover.latencyYFrac * 100).toFixed(3)}%`,
+                              opacity: isHovering ? 1 : 0,
+                              transition: smoothPosTransition
+                                ? "left 85ms cubic-bezier(0.22, 1, 0.36, 1), top 85ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease-out"
+                                : "opacity 180ms ease-out",
+                            }}
+                          />
+                        )}
                         {extraList.map((ev) => (
                           <div
                             key={ev.key}
@@ -3359,6 +3723,28 @@ const DualAreaSparkChart: React.FC<{
                                 +{allCores.length - topCores.length} more cores
                               </div>
                             )}
+                            {displayedHover.clientCount != null && (
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="flex items-center gap-1.5 text-slate-300">
+                                  <span className="h-2 w-2 rounded-[2px] bg-slate-400/70" />
+                                  Clients
+                                </span>
+                                <span className="font-mono-tabular font-semibold text-slate-200">
+                                  {displayedHover.clientCount}
+                                </span>
+                              </div>
+                            )}
+                            {displayedHover.latencyMs != null && (
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="flex items-center gap-1.5 text-slate-300">
+                                  <span className="h-2 w-2 rounded-full bg-amber-400" />
+                                  Latency
+                                </span>
+                                <span className="font-mono-tabular font-semibold text-amber-400">
+                                  {displayedHover.latencyMs.toFixed(1)} ms
+                                </span>
+                              </div>
+                            )}
                             {displayedHover.dropLossPct != null && (
                               <div className="flex items-center justify-between gap-2 text-rose-400">
                                 <span className="flex items-center gap-1.5">
@@ -3428,6 +3814,28 @@ const DualAreaSparkChart: React.FC<{
                                 </span>
                               </div>
                             ))}
+                            {displayedHover.clientCount != null && (
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="flex items-center gap-1.5 text-slate-300">
+                                  <span className="h-2 w-2 rounded-[2px] bg-slate-400/70" />
+                                  Clients
+                                </span>
+                                <span className="font-mono-tabular font-semibold text-slate-200">
+                                  {displayedHover.clientCount}
+                                </span>
+                              </div>
+                            )}
+                            {displayedHover.latencyMs != null && (
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="flex items-center gap-1.5 text-slate-300">
+                                  <span className="h-2 w-2 rounded-full bg-amber-400" />
+                                  Latency
+                                </span>
+                                <span className="font-mono-tabular font-semibold text-amber-400">
+                                  {displayedHover.latencyMs.toFixed(1)} ms
+                                </span>
+                              </div>
+                            )}
                             {displayedHover.dropLossPct != null && (
                               <div className="flex items-center justify-between gap-2 text-rose-400">
                                 <span className="flex items-center gap-1.5">
@@ -3454,6 +3862,25 @@ const DualAreaSparkChart: React.FC<{
             ))}
           </div>
         </div>
+
+        {showYAxis && yAxisPosition === "right" && (
+          <div className="flex w-14 shrink-0 flex-col">
+            <div
+              className={`relative ${plotHeightClass} w-full select-none pl-2 text-left font-mono-tabular text-[11px] text-slate-400`}
+            >
+              {[0, 0.25, 0.5, 0.75, 1].map((r) => (
+                <span
+                  key={r}
+                  style={{ top: `${((topPad + plotSpanY * r) / height) * 100}%` }}
+                  className="absolute left-2 -translate-y-1/2 leading-none"
+                >
+                  {formatDynamicBpsTick(r === 1 ? 0 : maxVal * (1 - r))}
+                </span>
+              ))}
+            </div>
+            <div className="mt-1 pt-1.5" aria-hidden="true" />
+          </div>
+        )}
       </div>
     </div>
   );
@@ -3804,13 +4231,22 @@ export const App: React.FC = () => {
 
   // Domain Telemetry State
   const [overview, setOverview] = useState<OverviewPayload | null>(null);
-  const [overviewGraphMode, setOverviewGraphMode] = useState<OverviewRangeKey>("live");
+  const [overviewGraphMode, setOverviewGraphMode] = useState<OverviewRangeKey>("1d");
+  const overviewGraphModeRef = useRef<OverviewRangeKey>(overviewGraphMode);
+  overviewGraphModeRef.current = overviewGraphMode;
   const [liveTrafficSeries, setLiveTrafficSeries] = useState<LiveTrafficSample[]>([]);
   const [overviewHistorySeries, setOverviewHistorySeries] = useState<
-    Array<{ time: string; rx_bps: number; tx_bps: number; latency_ms: number }>
+    Array<{
+      time: string;
+      rx_bps: number;
+      tx_bps: number;
+      latency_ms: number;
+      active_clients?: number | null;
+    }>
   >([]);
   const [loadingOverviewRange, setLoadingOverviewRange] = useState(false);
   const overviewTrafficReqIdRef = useRef<number>(0);
+  const overviewRangeMountedRef = useRef(false);
   const [interfaces, setInterfaces] = useState<SNMPInterface[]>([]);
   const [snmpTelemetry, setSnmpTelemetry] = useState<SNMPTelemetryPayload | null>(null);
   const [snmpTelemetryRange, setSnmpTelemetryRange] = useState<"1h" | "6h" | "24h" | "7d" | "30d">(
@@ -5345,8 +5781,8 @@ export const App: React.FC = () => {
         const data: OverviewPayload = await r.json();
         setOverview(data);
         if (
-          overviewGraphMode === "1d" ||
-          (overviewGraphMode === "live" && overviewHistorySeries.length === 0)
+          overviewGraphModeRef.current === "1d" ||
+          (overviewGraphModeRef.current === "live" && overviewHistorySeries.length === 0)
         ) {
           setOverviewHistorySeries(data.wan_series || []);
         }
@@ -5687,6 +6123,10 @@ export const App: React.FC = () => {
   }, [selectedDeviceRef]);
 
   useEffect(() => {
+    if (!overviewRangeMountedRef.current) {
+      overviewRangeMountedRef.current = true;
+      if (overviewGraphMode === "1d") return;
+    }
     if (overviewGraphMode !== "live") {
       fetchOverviewTraffic(overviewGraphMode, true);
     }
@@ -6286,6 +6726,40 @@ export const App: React.FC = () => {
   const currentLatencyMs = isCustomOverviewSource
     ? null
     : (latestLiveSample?.latency_ms ?? gw?.wan_latency_ms ?? null);
+  const latestClients =
+    latestLiveSample?.active_clients ??
+    latestWanSample?.active_clients ??
+    (gw
+      ? Math.max(
+          gw.active_wan_clients || 0,
+          (gw.active_lan_clients || 0) + (gw.active_wlan_clients || 0),
+        )
+      : null);
+  const overviewClientBars = activeOverviewSeries
+    .map((pt) => {
+      const count =
+        pt.active_clients != null
+          ? pt.active_clients
+          : isLiveOverview && gw
+            ? Math.max(
+                gw.active_wan_clients || 0,
+                (gw.active_lan_clients || 0) + (gw.active_wlan_clients || 0),
+              )
+            : null;
+      return count != null && count > 0 ? { label: pt.time, count } : null;
+    })
+    .filter((x): x is { label: string; count: number } => x !== null);
+  const overviewLatencySeries = activeOverviewSeries
+    .map((pt) => {
+      const ms =
+        pt.latency_ms != null && pt.latency_ms > 0
+          ? pt.latency_ms
+          : isLiveOverview && gw && gw.wan_latency_ms > 0
+            ? gw.wan_latency_ms
+            : 0;
+      return ms > 0 ? { label: pt.time, ms } : null;
+    })
+    .filter((x): x is { label: string; ms: number } => x !== null);
   const filteredHosts = selectedSubnet
     ? hosts.filter((h) => h.subnet_cidr === selectedSubnet)
     : hosts;
@@ -8220,13 +8694,16 @@ export const App: React.FC = () => {
                 </div>
                 <div className="flex flex-wrap items-center gap-3">
                   {currentRxBps !== null && currentTxBps !== null && (
-                    <div className="flex items-center gap-3 font-mono-tabular text-xs">
-                      <span className="text-emerald-400">RX: {formatBps(currentRxBps)}</span>
-                      <span className="text-sky-400">TX: {formatBps(currentTxBps)}</span>
+                    <div className="flex flex-wrap items-center gap-3 font-mono-tabular text-xs">
+                      <span className="text-sky-400">RX: {formatBps(currentRxBps)}</span>
+                      <span className="text-violet-400">TX: {formatBps(currentTxBps)}</span>
                       {currentLatencyMs !== null && currentLatencyMs > 0 && (
-                        <span className="text-slate-400">
+                        <span className="text-amber-400">
                           Latency: {currentLatencyMs.toFixed(1)} ms
                         </span>
+                      )}
+                      {latestClients !== null && latestClients > 0 && (
+                        <span className="text-slate-300">Clients: {latestClients}</span>
                       )}
                     </div>
                   )}
@@ -8294,8 +8771,17 @@ export const App: React.FC = () => {
                 </div>
               </div>
               <DualAreaSparkChart
+                height={224}
+                plotHeightClass="h-56"
                 showYAxis={true}
-                fixedMaxBps={ispCeilingBps}
+                yAxisPosition="right"
+                showVerticalGrid={true}
+                endLabelNow={true}
+                areaOpacity={0.35}
+                primaryColor="#38BDF8"
+                secondaryColor="#A78BFA"
+                clientBars={overviewClientBars}
+                latencySeries={overviewLatencySeries}
                 liveMode={isLiveOverview}
                 liveWindowMs={120_000}
                 windowMs={
@@ -15148,9 +15634,9 @@ export const App: React.FC = () => {
                     Internet Service Provider (ISP) Speed
                   </h3>
                   <p className="mt-0.5 text-xs text-slate-400">
-                    Set your provisioned ISP bandwidth in Mbps to lock the Overview traffic graph
-                    Y-axis from <span className="font-mono-tabular text-slate-300">0</span> to your
-                    configured ceiling (set 0 for no fixed ceiling).
+                    Record your provisioned ISP download/upload speed in Mbps to display your plan
+                    badge on the Overview traffic card (throughput Y-axis auto-scales dynamically to
+                    active traffic).
                   </p>
                 </div>
                 <span className="rounded border border-slate-700 bg-[#090D16] px-2.5 py-1 font-mono-tabular text-xs text-emerald-400">
