@@ -7013,6 +7013,8 @@ export const App: React.FC = () => {
   const handleGoHome = (e?: React.MouseEvent) => {
     if (e && isModifiedClick(e)) return;
     if (e) e.preventDefault();
+    setHoveredNavTab(null);
+    setOverviewGraphMode("1d");
     navigateToPath("/");
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
@@ -7024,6 +7026,9 @@ export const App: React.FC = () => {
     if (e && isModifiedClick(e)) return;
     if (e) e.preventDefault();
     setHoveredNavTab(null);
+    if (tabId === "pulse") {
+      setOverviewGraphMode("1d");
+    }
     navigateToTab(tabId);
   };
 
@@ -7282,14 +7287,21 @@ export const App: React.FC = () => {
               {primaryTabs.map((tab) => {
                 const Icon = tab.icon;
                 const active = activeTab === tab.id;
-                const menuOpen = hoveredNavTab === tab.id;
+                const hasDropdown = tab.id !== "pulse";
+                const menuOpen = hasDropdown && hoveredNavTab === tab.id;
                 return (
                   <div
                     key={tab.id}
                     className="relative"
-                    onMouseEnter={() => setHoveredNavTab(tab.id)}
+                    onMouseEnter={() => {
+                      if (hasDropdown) setHoveredNavTab(tab.id);
+                      else setHoveredNavTab(null);
+                    }}
                     onMouseLeave={() => setHoveredNavTab((cur) => (cur === tab.id ? null : cur))}
-                    onFocus={() => setHoveredNavTab(tab.id)}
+                    onFocus={() => {
+                      if (hasDropdown) setHoveredNavTab(tab.id);
+                      else setHoveredNavTab(null);
+                    }}
                     onBlur={(e) => {
                       if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
                         setHoveredNavTab((cur) => (cur === tab.id ? null : cur));
@@ -7300,8 +7312,8 @@ export const App: React.FC = () => {
                       href={TAB_PATHS[tab.id]}
                       onClick={(e) => handleSelectNavTab(tab.id, e)}
                       aria-current={active ? "page" : undefined}
-                      aria-haspopup="menu"
-                      aria-expanded={menuOpen}
+                      aria-haspopup={hasDropdown ? "menu" : undefined}
+                      aria-expanded={hasDropdown ? menuOpen : undefined}
                       className={`group flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium transition-all duration-150 ${
                         active ? tab.activeClass : tab.inactiveClass
                       }`}
@@ -7312,11 +7324,13 @@ export const App: React.FC = () => {
                         }`}
                       />
                       <span>{tab.label}</span>
-                      <ChevronDown
-                        className={`h-3 w-3 opacity-60 transition-transform duration-150 ${
-                          menuOpen ? "rotate-180 opacity-100" : ""
-                        }`}
-                      />
+                      {hasDropdown && (
+                        <ChevronDown
+                          className={`h-3 w-3 opacity-60 transition-transform duration-150 ${
+                            menuOpen ? "rotate-180 opacity-100" : ""
+                          }`}
+                        />
+                      )}
                     </a>
 
                     {menuOpen && (
@@ -7479,45 +7493,6 @@ export const App: React.FC = () => {
                                   <span>Add Device</span>
                                 </button>
                               </div>
-                            </div>
-                          )}
-
-                          {tab.id === "pulse" && (
-                            <div className="space-y-0.5">
-                              <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-                                Traffic Window
-                              </div>
-                              {(
-                                [
-                                  { id: "live", label: "Live Stream" },
-                                  { id: "1h", label: "Last 1 Hour (1H)" },
-                                  { id: "12h", label: "Last 12 Hours (12H)" },
-                                  { id: "1d", label: "Last 24 Hours (1D)" },
-                                  { id: "7d", label: "Last 7 Days (7D)" },
-                                  { id: "1m", label: "Last 30 Days (1M)" },
-                                ] as Array<{ id: OverviewRangeKey; label: string }>
-                              ).map((opt) => (
-                                <button
-                                  key={opt.id}
-                                  type="button"
-                                  role="menuitem"
-                                  onClick={() => {
-                                    setOverviewGraphMode(opt.id);
-                                    setHoveredNavTab(null);
-                                    navigateToTab("pulse");
-                                  }}
-                                  className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left transition ${
-                                    activeTab === "pulse" && overviewGraphMode === opt.id
-                                      ? "bg-emerald-500/20 font-semibold text-emerald-200"
-                                      : "text-slate-300 hover:bg-slate-800/90 hover:text-white"
-                                  }`}
-                                >
-                                  <span>{opt.label}</span>
-                                  {opt.id === "live" && (
-                                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                                  )}
-                                </button>
-                              ))}
                             </div>
                           )}
 
