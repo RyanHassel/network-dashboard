@@ -1902,6 +1902,42 @@ function formatBpsParts(bps: number | undefined | null): { value: string; unit: 
   return { value: val.toFixed(0), unit: "bps" };
 }
 
+const ROLLING_DIGITS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] as const;
+
+const RollingNumber: React.FC<{ value: string; className?: string }> = ({
+  value,
+  className = "",
+}) => {
+  const chars = Array.from(value);
+  return (
+    <span className={`inline-flex items-baseline whitespace-nowrap ${className}`}>
+      {chars.map((ch, idx) => {
+        const rightKey = `pos-${chars.length - 1 - idx}`;
+        if (ch >= "0" && ch <= "9") {
+          const digit = Number(ch);
+          return (
+            <span key={rightKey} className="rolling-digit-window">
+              <span
+                className="rolling-digit-track"
+                style={{ transform: `translate3d(0, -${digit * 10}%, 0)` }}
+              >
+                {ROLLING_DIGITS.map((d) => (
+                  <span key={d}>{d}</span>
+                ))}
+              </span>
+            </span>
+          );
+        }
+        return (
+          <span key={rightKey} className="inline-block h-[1.08em] leading-[1.08em] align-bottom">
+            {ch === " " ? "\u00A0" : ch}
+          </span>
+        );
+      })}
+    </span>
+  );
+};
+
 const AnimatedBpsValue: React.FC<{
   bps: number | null;
   valueClassName?: string;
@@ -1975,8 +2011,15 @@ const AnimatedBpsValue: React.FC<{
   const parts = formatBpsParts(displayBps);
   return (
     <span className="inline-flex items-baseline gap-1.5 whitespace-nowrap font-mono-tabular">
-      <span className={`inline-block w-[6.5ch] text-right ${valueClassName}`}>{parts.value}</span>
-      <span className={`inline-block w-[4.5ch] text-left ${unitClassName}`}>{parts.unit}</span>
+      <span className={`inline-block w-[6.5ch] text-right ${valueClassName}`}>
+        <RollingNumber value={parts.value} />
+      </span>
+      <span
+        key={parts.unit}
+        className={`rolling-unit-fade inline-block w-[4.5ch] text-left ${unitClassName}`}
+      >
+        {parts.unit}
+      </span>
     </span>
   );
 };
@@ -9174,7 +9217,7 @@ export const App: React.FC = () => {
                               <span
                                 className={`inline-block w-[5ch] text-right text-lg sm:text-xl font-bold tracking-tight ${valClass}`}
                               >
-                                {rtt.toFixed(1)}
+                                <RollingNumber value={rtt.toFixed(1)} />
                               </span>
                               <span className="ml-1 inline-block w-[2.5ch] text-left text-xs font-semibold text-slate-400">
                                 ms
@@ -9206,7 +9249,7 @@ export const App: React.FC = () => {
                       </div>
                       <div className="mt-0.5 whitespace-nowrap font-mono-tabular text-base font-semibold text-amber-400">
                         <span className="inline-block w-[5ch] text-right">
-                          {currentLatencyMs.toFixed(1)}
+                          <RollingNumber value={currentLatencyMs.toFixed(1)} />
                         </span>
                         <span className="ml-1 text-xs font-medium text-amber-300/75">ms</span>
                       </div>
@@ -9218,7 +9261,9 @@ export const App: React.FC = () => {
                         Active Clients
                       </div>
                       <div className="mt-0.5 whitespace-nowrap font-mono-tabular text-base font-semibold text-slate-200">
-                        <span className="inline-block w-[4ch] text-right">{latestClients}</span>
+                        <span className="inline-block w-[4ch] text-right">
+                          <RollingNumber value={String(latestClients)} />
+                        </span>
                       </div>
                     </div>
                   )}
@@ -9306,7 +9351,7 @@ export const App: React.FC = () => {
                         Total Used
                       </div>
                       <div className="mt-1 font-mono-tabular text-xl font-bold text-white">
-                        {formatBytes(Math.round(mu.total_bytes))}
+                        <RollingNumber value={formatBytes(Math.round(mu.total_bytes))} />
                       </div>
                     </div>
                     <div className="rounded-lg border border-slate-800/80 bg-[#090D16] px-3.5 py-2.5">
@@ -9315,7 +9360,7 @@ export const App: React.FC = () => {
                         Downloaded
                       </div>
                       <div className="mt-1 font-mono-tabular text-xl font-bold text-sky-400">
-                        {formatBytes(Math.round(mu.rx_bytes))}
+                        <RollingNumber value={formatBytes(Math.round(mu.rx_bytes))} />
                       </div>
                     </div>
                     <div className="rounded-lg border border-slate-800/80 bg-[#090D16] px-3.5 py-2.5">
@@ -9324,7 +9369,7 @@ export const App: React.FC = () => {
                         Uploaded
                       </div>
                       <div className="mt-1 font-mono-tabular text-xl font-bold text-violet-400">
-                        {formatBytes(Math.round(mu.tx_bytes))}
+                        <RollingNumber value={formatBytes(Math.round(mu.tx_bytes))} />
                       </div>
                     </div>
                     <div className="rounded-lg border border-slate-800/80 bg-[#090D16] px-3.5 py-2.5">
@@ -9332,7 +9377,7 @@ export const App: React.FC = () => {
                         Daily Average
                       </div>
                       <div className="mt-1 font-mono-tabular text-xl font-bold text-slate-200">
-                        {formatBytes(dailyAvgBytes)}
+                        <RollingNumber value={formatBytes(dailyAvgBytes)} />
                         <span className="ml-1 text-xs font-medium text-slate-400">/ day</span>
                       </div>
                     </div>
