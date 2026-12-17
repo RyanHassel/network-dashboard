@@ -1,4 +1,5 @@
 import asyncio
+import calendar
 import gzip
 import importlib.metadata
 import ipaddress
@@ -3325,9 +3326,281 @@ async def _query_overview_traffic_series(
     return series, rk
 
 
+_monthly_usage_cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
+
+
+async def _query_monthly_data_usage(
+    conn: asyncpg.Connection,
+    graph_settings: Optional[Dict[str, Any]] = None,
+    month_start_iso: Optional[str] = None,
+    tz_offset_min: int = 0,
+) -> Dict[str, Any]:
+    """Computes month-to-date (1st -> today) Download/Upload byte totals & daily breakdown."""
+    tz_offset_min = max(-840, min(840, int(tz_offset_min or 0)))
+    now_utc = datetime.now(timezone.utc)
+    now_local = now_utc - timedelta(minutes=tz_offset_min)
+    default_local_first = datetime(now_local.year, now_local.month, 1, tzinfo=timezone.utc)
+    month_start_utc = default_local_first + timedelta(minutes=tz_offset_min)
+
+    if month_start_iso:
+        try:
+            raw_ms = str(month_start_iso).strip()
+            if raw_ms.endswith("Z"):
+                raw_ms = raw_ms[:-1] + "+00:00"
+            parsed_ms = datetime.fromisoformat(raw_ms)
+            if parsed_ms.tzinfo is None:
+                parsed_ms = parsed_ms.replace(tzinfo=timezone.utc)
+            else:
+                parsed_ms = parsed_ms.astimezone(timezone.utc)
+            if (now_utc - timedelta(days=35)) <= parsed_ms <= now_utc:
+                month_start_utc = parsed_ms
+        except Exception:
+            pass
+
+    local_start = month_start_utc - timedelta(minutes=tz_offset_min)
+    first_local_date = local_start.date()
+    today_local_date = now_local.date()
+    if first_local_date > today_local_date or (today_local_date - first_local_date).days > 35:
+        first_local_date = default_local_first.date()
+
+    if graph_settings is None:
+        graph_settings = await _read_overview_graph_settings(conn)
+
+    cache_key = json.dumps(
+        {
+            "ms": month_start_utc.isoformat(),
+            "tz": tz_offset_min,
+            "gs": graph_settings,
+        },
+        sort_keys=True,
+    )
+    mono_now = time.monotonic()
+    cached = _monthly_usage_cache.get(cache_key)
+    if cached and (mono_now - cached[0]) < 60.0:
+        return cached[1]
+
+    selections = graph_settings.get("selections") or []
+    use_custom = graph_settings.get("mode") == "custom" and bool(selections)
+    clean_avg_in = _clean_bps_sql("avg_in_bps")
+    clean_avg_out = _clean_bps_sql("avg_out_bps")
+    clean_raw_in = _clean_bps_sql("in_bps")
+    clean_raw_out = _clean_bps_sql("out_bps")
+
+    hourly_rows: List[Any] = []
+    source_used = "unifi"
+
+    if use_custom:
+        source_used = "custom"
+        all_if_ips: List[str] = []
+        spec_ips: List[str] = []
+        spec_indices: List[int] = []
+        for s in selections:
+            ip = str(s.get("device_ip") or "").strip()
+            if not ip:
+                continue
+            idxs = [int(i) for i in (s.get("if_indices") or []) if int(i) > 0]
+            if not idxs:
+                all_if_ips.append(ip)
+            else:
+                for idx in idxs:
+                    spec_ips.append(ip)
+                    spec_indices.append(idx)
+
+        custom_where = f"""
+            (
+                (device_ip = ANY($1::text[]) AND {_NON_LOOPBACK_SQL})
+                OR (device_ip, if_index) IN (SELECT * FROM unnest($2::text[], $3::int[]))
+            )
+        """
+        try:
+            hourly_rows = list(
+                await conn.fetch(
+                    f"""
+                    SELECT bucket,
+                           SUM(
+                               COALESCE({clean_avg_in}, 0.0) / 8.0 *
+                               GREATEST(
+                                   0.0,
+                                   LEAST(
+                                       3600.0,
+                                       EXTRACT(EPOCH FROM (LEAST(NOW(), bucket + INTERVAL '1 hour') - GREATEST($4::timestamptz, bucket)))
+                                   )
+                               )
+                           ) AS rx_bytes,
+                           SUM(
+                               COALESCE({clean_avg_out}, 0.0) / 8.0 *
+                               GREATEST(
+                                   0.0,
+                                   LEAST(
+                                       3600.0,
+                                       EXTRACT(EPOCH FROM (LEAST(NOW(), bucket + INTERVAL '1 hour') - GREATEST($4::timestamptz, bucket)))
+                                   )
+                               )
+                           ) AS tx_bytes
+                    FROM snmp_metrics_hourly
+                    WHERE bucket >= date_trunc('hour', $4::timestamptz)
+                      AND {custom_where}
+                    GROUP BY bucket
+                    ORDER BY bucket ASC
+                    """,
+                    all_if_ips,
+                    spec_ips,
+                    spec_indices,
+                    month_start_utc,
+                )
+            )
+        except Exception:
+            hourly_rows = []
+
+        if not hourly_rows:
+            try:
+                hourly_rows = list(
+                    await conn.fetch(
+                        f"""
+                        SELECT bucket,
+                               SUM(if_rx_bps / 8.0 * active_sec) AS rx_bytes,
+                               SUM(if_tx_bps / 8.0 * active_sec) AS tx_bytes
+                        FROM (
+                            SELECT time_bucket('1 hour', time) AS bucket,
+                                   device_ip,
+                                   if_index,
+                                   AVG(COALESCE({clean_raw_in}, 0.0)) AS if_rx_bps,
+                                   AVG(COALESCE({clean_raw_out}, 0.0)) AS if_tx_bps,
+                                   LEAST(3600.0, GREATEST(60.0, EXTRACT(EPOCH FROM (MAX(time) - MIN(time))) + 60.0)) AS active_sec
+                            FROM snmp_metrics_raw
+                            WHERE time >= $4::timestamptz
+                              AND {custom_where}
+                            GROUP BY bucket, device_ip, if_index
+                        ) sub
+                        GROUP BY bucket
+                        ORDER BY bucket ASC
+                        """,
+                        all_if_ips,
+                        spec_ips,
+                        spec_indices,
+                        month_start_utc,
+                    )
+                )
+            except Exception:
+                hourly_rows = []
+    else:
+        try:
+            gw_hourly = await conn.fetch(
+                """
+                SELECT time_bucket('1 hour', time) AS bucket,
+                       (AVG(GREATEST(0.0, COALESCE(wan_rx_bps, 0.0))) / 8.0) *
+                       LEAST(3600.0, GREATEST(30.0, EXTRACT(EPOCH FROM (MAX(time) - MIN(time))) + 30.0)) AS rx_bytes,
+                       (AVG(GREATEST(0.0, COALESCE(wan_tx_bps, 0.0))) / 8.0) *
+                       LEAST(3600.0, GREATEST(30.0, EXTRACT(EPOCH FROM (MAX(time) - MIN(time))) + 30.0)) AS tx_bytes
+                FROM unifi_gateway_metrics
+                WHERE time >= $1
+                GROUP BY bucket
+                ORDER BY bucket ASC
+                """,
+                month_start_utc,
+            )
+            if gw_hourly:
+                hourly_rows = list(gw_hourly)
+                source_used = "unifi"
+        except Exception:
+            hourly_rows = []
+
+        if not hourly_rows:
+            source_used = "snmp"
+            try:
+                hourly_rows = list(
+                    await conn.fetch(
+                        f"""
+                        SELECT bucket,
+                               SUM(
+                                   COALESCE({clean_avg_in}, 0.0) / 8.0 *
+                                   GREATEST(
+                                       0.0,
+                                       LEAST(
+                                           3600.0,
+                                           EXTRACT(EPOCH FROM (LEAST(NOW(), bucket + INTERVAL '1 hour') - GREATEST($1::timestamptz, bucket)))
+                                       )
+                                   )
+                               ) AS rx_bytes,
+                               SUM(
+                                   COALESCE({clean_avg_out}, 0.0) / 8.0 *
+                                   GREATEST(
+                                       0.0,
+                                       LEAST(
+                                           3600.0,
+                                           EXTRACT(EPOCH FROM (LEAST(NOW(), bucket + INTERVAL '1 hour') - GREATEST($1::timestamptz, bucket)))
+                                       )
+                                   )
+                               ) AS tx_bytes
+                        FROM snmp_metrics_hourly
+                        WHERE bucket >= date_trunc('hour', $1::timestamptz)
+                          AND {_NON_LOOPBACK_SQL}
+                        GROUP BY bucket
+                        ORDER BY bucket ASC
+                        """,
+                        month_start_utc,
+                    )
+                )
+            except Exception:
+                hourly_rows = []
+
+    daily_map: Dict[Any, List[float]] = {}
+    total_rx_bytes = 0.0
+    total_tx_bytes = 0.0
+    for r in hourly_rows:
+        b_dt = r["bucket"]
+        if b_dt is None:
+            continue
+        rx_b = max(0.0, float(r["rx_bytes"] or 0.0))
+        tx_b = max(0.0, float(r["tx_bytes"] or 0.0))
+        b_local_date = (b_dt.astimezone(timezone.utc) - timedelta(minutes=tz_offset_min)).date()
+        if b_local_date < first_local_date or b_local_date > today_local_date:
+            continue
+        slot = daily_map.setdefault(b_local_date, [0.0, 0.0])
+        slot[0] += rx_b
+        slot[1] += tx_b
+        total_rx_bytes += rx_b
+        total_tx_bytes += tx_b
+
+    days: List[Dict[str, Any]] = []
+    cur_d = first_local_date
+    while cur_d <= today_local_date:
+        rx_d, tx_d = daily_map.get(cur_d, (0.0, 0.0))
+        days.append(
+            {
+                "date": cur_d.isoformat(),
+                "day": cur_d.day,
+                "rx_bytes": int(round(rx_d)),
+                "tx_bytes": int(round(tx_d)),
+                "total_bytes": int(round(rx_d + tx_d)),
+            }
+        )
+        cur_d += timedelta(days=1)
+
+    _, days_in_month = calendar.monthrange(today_local_date.year, today_local_date.month)
+    result = {
+        "month_start": month_start_utc.isoformat(),
+        "as_of": now_utc.isoformat(),
+        "month_label": now_local.strftime("%b %Y"),
+        "days_elapsed": len(days),
+        "days_in_month": days_in_month,
+        "rx_bytes": int(round(total_rx_bytes)),
+        "tx_bytes": int(round(total_tx_bytes)),
+        "total_bytes": int(round(total_rx_bytes + total_tx_bytes)),
+        "source": source_used,
+        "days": days,
+    }
+    if len(_monthly_usage_cache) > 32:
+        _monthly_usage_cache.clear()
+    _monthly_usage_cache[cache_key] = (mono_now, result)
+    return result
+
+
 @app.get("/api/overview")
 async def get_pulse_overview(
     range_key: str = Query(default="1d", alias="range"),
+    month_start: Optional[str] = Query(default=None),
+    tz_offset_min: int = Query(default=0),
 ) -> Dict[str, Any]:
     pool = _get_pool()
     async with pool.acquire() as conn:
@@ -3352,6 +3625,12 @@ async def get_pulse_overview(
             conn, overview_graph_settings, bool(gw_row)
         )
         isp_settings = await _read_isp_settings(conn)
+        monthly_usage = await _query_monthly_data_usage(
+            conn,
+            graph_settings=overview_graph_settings,
+            month_start_iso=month_start,
+            tz_offset_min=tz_offset_min,
+        )
 
         unifi_devs = await conn.fetch(
             """
@@ -3432,6 +3711,7 @@ async def get_pulse_overview(
         "overview_graph_source": overview_graph_source,
         "live_series": await _read_live_traffic_series(120),
         "wan_icmp": await _read_wan_icmp(),
+        "monthly_usage": monthly_usage,
         "unifi_devices": devices_list,
         "snmp_devices": snmp_list,
         "scanner_summary": dict(host_counts) if host_counts else {"online_hosts": 0, "total_discovered": 0},

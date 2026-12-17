@@ -1718,6 +1718,27 @@ interface LiveTrafficSample {
   device_count?: number;
 }
 
+interface MonthlyDataUsageDay {
+  date: string;
+  day: number;
+  rx_bytes: number;
+  tx_bytes: number;
+  total_bytes: number;
+}
+
+interface MonthlyDataUsage {
+  month_start: string;
+  as_of: string;
+  month_label: string;
+  days_elapsed: number;
+  days_in_month: number;
+  rx_bytes: number;
+  tx_bytes: number;
+  total_bytes: number;
+  source: string;
+  days: MonthlyDataUsageDay[];
+}
+
 interface OverviewPayload {
   gateway: GatewayMetrics | null;
   wan_series: Array<{
@@ -1735,6 +1756,7 @@ interface OverviewPayload {
   overview_graph_source?: OverviewGraphSourceMeta;
   live_series?: LiveTrafficSample[];
   wan_icmp?: WanIcmpStatus | null;
+  monthly_usage?: MonthlyDataUsage | null;
   unifi_devices: Array<{
     device_id?: number | null;
     mac: string;
@@ -6135,7 +6157,20 @@ export const App: React.FC = () => {
 
   const fetchOverview = async () => {
     try {
-      const r = await fetch("/api/overview");
+      const now = new Date();
+      const monthStartIso = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        1,
+        0,
+        0,
+        0,
+        0,
+      ).toISOString();
+      const tzOffsetMin = now.getTimezoneOffset();
+      const r = await fetch(
+        `/api/overview?month_start=${encodeURIComponent(monthStartIso)}&tz_offset_min=${tzOffsetMin}`,
+      );
       if (r.ok) {
         const data: OverviewPayload = await r.json();
         setOverview(data);
@@ -9183,6 +9218,153 @@ export const App: React.FC = () => {
                 }))}
               />
             </div>
+
+            {overview?.monthly_usage && (() => {
+              const mu = overview.monthly_usage;
+              const days = mu.days || [];
+              const maxDayTotal = Math.max(1, ...days.map((d) => d.total_bytes));
+              const dailyAvgBytes = Math.round(mu.total_bytes / Math.max(1, mu.days_elapsed || 1));
+              const fmtShortDate = (isoDate: string) => {
+                const parts = isoDate.split("-");
+                if (parts.length !== 3) return isoDate;
+                const dObj = new Date(
+                  Number(parts[0]),
+                  Math.max(0, Number(parts[1]) - 1),
+                  Number(parts[2]),
+                );
+                return dObj.toLocaleDateString([], { month: "short", day: "numeric" });
+              };
+              const periodStartLbl = days.length > 0 ? fmtShortDate(days[0].date) : `${mu.month_label}`;
+              const periodEndLbl =
+                days.length > 0 ? fmtShortDate(days[days.length - 1].date) : "Today";
+              return (
+                <div className="rounded-xl border border-slate-800 bg-[#111827] p-5">
+                  <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-sm font-semibold text-white">Monthly Data Usage</h3>
+                        <span className="rounded border border-slate-700/80 bg-[#090D16] px-2 py-0.5 font-mono-tabular text-[11px] text-slate-300">
+                          {periodStartLbl} – {periodEndLbl}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-xs text-slate-400">
+                        Cumulative traffic from the 1st of the month through today ({mu.days_elapsed} of{" "}
+                        {mu.days_in_month} days)
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400">
+                      <span className="flex items-center gap-1.5">
+                        <span className="h-2 w-2 rounded-xs bg-sky-400/85" />
+                        Download
+                      </span>
+                      <span className="flex items-center gap-1.5">
+                        <span className="h-2 w-2 rounded-xs bg-violet-400/85" />
+                        Upload
+                      </span>
+                      <span className="rounded border border-slate-800 bg-[#090D16] px-2 py-0.5 font-mono-tabular text-slate-400">
+                        Resets on the 1st
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="mb-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                    <div className="rounded-lg border border-slate-800/80 bg-[#090D16] px-3.5 py-2.5">
+                      <div className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                        Total Used
+                      </div>
+                      <div className="mt-1 font-mono-tabular text-xl font-bold text-white">
+                        {formatBytes(Math.round(mu.total_bytes))}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-slate-800/80 bg-[#090D16] px-3.5 py-2.5">
+                      <div className="flex items-center gap-1 text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                        <ArrowDown className="h-3 w-3 text-sky-400" />
+                        Downloaded
+                      </div>
+                      <div className="mt-1 font-mono-tabular text-xl font-bold text-sky-400">
+                        {formatBytes(Math.round(mu.rx_bytes))}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-slate-800/80 bg-[#090D16] px-3.5 py-2.5">
+                      <div className="flex items-center gap-1 text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                        <ArrowUp className="h-3 w-3 text-violet-400" />
+                        Uploaded
+                      </div>
+                      <div className="mt-1 font-mono-tabular text-xl font-bold text-violet-400">
+                        {formatBytes(Math.round(mu.tx_bytes))}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-slate-800/80 bg-[#090D16] px-3.5 py-2.5">
+                      <div className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                        Daily Average
+                      </div>
+                      <div className="mt-1 font-mono-tabular text-xl font-bold text-slate-200">
+                        {formatBytes(dailyAvgBytes)}
+                        <span className="ml-1 text-xs font-medium text-slate-400">/ day</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {days.length > 0 && (
+                    <div className="rounded-lg border border-slate-800/80 bg-[#0B101B] px-3 pt-3 pb-2">
+                      <div className="flex h-24 items-end gap-1">
+                        {days.map((d) => {
+                          const rxH =
+                            d.rx_bytes > 0 ? Math.max(2, (d.rx_bytes / maxDayTotal) * 100) : 0;
+                          const txH =
+                            d.tx_bytes > 0 ? Math.max(2, (d.tx_bytes / maxDayTotal) * 100) : 0;
+                          const totalPct = d.total_bytes > 0 ? Math.min(100, rxH + txH) : 0;
+                          const rxShare =
+                            d.total_bytes > 0 ? (rxH / Math.max(0.01, rxH + txH)) * totalPct : 0;
+                          const txShare = Math.max(0, totalPct - rxShare);
+                          const dateText = fmtShortDate(d.date);
+                          const tipText = `${dateText} • ${formatBytes(Math.round(d.total_bytes))} (↓ ${formatBytes(Math.round(d.rx_bytes))} / ↑ ${formatBytes(Math.round(d.tx_bytes))})`;
+                          return (
+                            <div
+                              key={d.date}
+                              title={tipText}
+                              className="group relative flex h-full min-w-0 flex-1 flex-col justify-end"
+                            >
+                              <div className="flex h-full w-full flex-col justify-end overflow-hidden rounded-t-[2px] bg-slate-900/50 transition-colors group-hover:bg-slate-800/70">
+                                {d.tx_bytes > 0 && (
+                                  <div
+                                    style={{ height: `${txShare.toFixed(2)}%` }}
+                                    className="w-full bg-violet-400/80 transition-opacity group-hover:bg-violet-400"
+                                  />
+                                )}
+                                {d.rx_bytes > 0 && (
+                                  <div
+                                    style={{ height: `${rxShare.toFixed(2)}%` }}
+                                    className="w-full bg-sky-400/85 transition-opacity group-hover:bg-sky-400"
+                                  />
+                                )}
+                              </div>
+                              <div className="pointer-events-none absolute -top-8 left-1/2 z-30 -translate-x-1/2 whitespace-nowrap rounded-md border border-slate-700 bg-[#090D16] px-2 py-1 font-mono-tabular text-[11px] text-slate-200 opacity-0 shadow-lg transition-opacity duration-150 group-hover:opacity-100">
+                                {tipText}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      <div className="mt-1.5 flex items-center gap-1 border-t border-slate-800/70 pt-1 font-mono-tabular text-[10px] text-slate-500">
+                        {days.map((d, idx) => {
+                          const isEdge = idx === 0 || idx === days.length - 1;
+                          const isStep =
+                            days.length <= 16
+                              ? true
+                              : d.day % 5 === 0 && idx < days.length - 2;
+                          return (
+                            <span key={d.date} className="min-w-0 flex-1 text-center">
+                              {isEdge || isStep ? d.day : ""}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
               <div className="rounded-xl border border-slate-800 bg-[#111827] p-5">
