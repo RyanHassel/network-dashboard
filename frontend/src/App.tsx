@@ -1711,6 +1711,8 @@ interface LiveTrafficSample {
   tx_bps: number;
   latency_ms?: number;
   active_clients?: number | null;
+  cf_rtt_ms?: number | null;
+  gg_rtt_ms?: number | null;
   wan_icmp?: WanIcmpStatus | null;
   source?: string;
   device_count?: number;
@@ -1724,6 +1726,8 @@ interface OverviewPayload {
     tx_bps: number;
     latency_ms: number;
     active_clients?: number | null;
+    cf_rtt_ms?: number | null;
+    gg_rtt_ms?: number | null;
   }>;
   series_range?: string;
   isp_settings?: ISPSettings;
@@ -1923,6 +1927,41 @@ const AnimatedBpsValue: React.FC<{
     </span>
   );
 };
+
+const CloudflareIcon: React.FC<{ className?: string }> = ({ className = "h-5 w-5" }) => (
+  <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+    <path
+      d="M17.2 17.5H6.3a3.6 3.6 0 0 1-.4-7.18A5.2 5.2 0 0 1 15.9 8.6a3.9 3.9 0 0 1 4.2 3.85 3.4 3.4 0 0 1-2.9 5.05Z"
+      fill="#F38020"
+    />
+    <path
+      d="M17.2 17.5h-4.1a3.1 3.1 0 0 1-.3-6.18 4.3 4.3 0 0 1 7.6 1.78 2.9 2.9 0 0 1-3.2 4.4Z"
+      fill="#FAAE40"
+      fillOpacity="0.9"
+    />
+  </svg>
+);
+
+const GoogleIcon: React.FC<{ className?: string }> = ({ className = "h-4 w-4" }) => (
+  <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+    <path
+      d="M21.8 12.23c0-.72-.06-1.41-.19-2.08H12v3.94h5.49a4.7 4.7 0 0 1-2.04 3.08v2.56h3.3c1.93-1.78 3.05-4.4 3.05-7.5Z"
+      fill="#4285F4"
+    />
+    <path
+      d="M12 22c2.75 0 5.06-.91 6.75-2.47l-3.3-2.56c-.91.61-2.08.98-3.45.98-2.65 0-4.9-1.79-5.7-4.2H2.89v2.64A10 10 0 0 0 12 22Z"
+      fill="#34A853"
+    />
+    <path
+      d="M6.3 13.75a6.01 6.01 0 0 1 0-3.5V7.61H2.89a10 10 0 0 0 0 8.78l3.41-2.64Z"
+      fill="#FBBC05"
+    />
+    <path
+      d="M12 6.05c1.5 0 2.84.52 3.9 1.53l2.92-2.92C17.05 2.99 14.75 2 12 2A10 10 0 0 0 2.89 7.61l3.41 2.64c.8-2.41 3.05-4.2 5.7-4.2Z"
+      fill="#EA4335"
+    />
+  </svg>
+);
 
 function formatAxisMbps(bps: number | undefined | null): string {
   const mbps = Number(bps || 0) / 1_000_000;
@@ -2277,6 +2316,15 @@ const DualAreaSparkChart: React.FC<{
   fixedMaxBps?: number | null;
   clientBars?: Array<{ label: string; count: number }>;
   latencySeries?: Array<{ label: string; ms: number }>;
+  leftAxisLabel?: string;
+  leftLines?: Array<{
+    key: string;
+    label: string;
+    color: string;
+    opacity?: number;
+    dashArray?: string;
+    points: Array<{ label: string; ms: number }>;
+  }>;
   primaryLabel?: string;
   secondaryLabel?: string;
   primaryShortLabel?: string;
@@ -2312,6 +2360,8 @@ const DualAreaSparkChart: React.FC<{
   fixedMaxBps = null,
   clientBars,
   latencySeries,
+  leftAxisLabel,
+  leftLines,
   primaryLabel = "Download (RX)",
   secondaryLabel = "Upload (TX)",
   primaryShortLabel = "Download",
@@ -2367,6 +2417,7 @@ const DualAreaSparkChart: React.FC<{
     clientCount?: number | null;
     latencyMs?: number | null;
     latencyYFrac?: number | null;
+    leftLineVals?: Array<{ key: string; label: string; color: string; val: number; yFrac: number }>;
     extraVals?: Array<{ key: string; label: string; color: string; val: number; yFrac: number }>;
   } | null>(null);
 
@@ -2888,22 +2939,84 @@ const DualAreaSparkChart: React.FC<{
     }
   }
 
+  const parsedVisibleLeftLines = (leftLines || []).map((ll) => {
+    const parsed = ll.points
+      .map((p) => ({ ts: new Date(p.label).getTime(), val: Math.max(0, p.ms || 0) }))
+      .filter((p) => !Number.isNaN(p.ts) && p.val > 0)
+      .sort((a, b) => a.ts - b.ts);
+    let visible: Array<{ x: number; val: number }> = [];
+    if (overlayWinSpan > 0 && !Number.isNaN(overlayWinStart) && parsed.length > 0) {
+      const winEnd = overlayWinStart + overlayWinSpan;
+      let startIdx = parsed.findIndex((p) => p.ts >= overlayWinStart);
+      if (startIdx === -1) {
+        if (parsed[parsed.length - 1].ts <= winEnd) {
+          startIdx = parsed.length - 1;
+        }
+      } else if (startIdx > 0) {
+        startIdx -= 1;
+      }
+      if (startIdx >= 0) {
+        visible = parsed
+          .slice(startIdx)
+          .filter((p) => p.ts <= winEnd + overlayWinSpan * 0.05)
+          .map((p) => ({
+            x: ((p.ts - overlayWinStart) / overlayWinSpan) * width,
+            val: p.val,
+          }));
+      }
+    }
+    return { ...ll, visible };
+  });
+
   const hasClientOverlay = visibleClients.length > 0;
   const hasLatencyOverlay = visibleLatency.length > 0;
-  const showLeftOverlayAxis = hasClientOverlay || hasLatencyOverlay;
+  const hasLeftLines = parsedVisibleLeftLines.some((s) => s.visible.length > 0);
+  const showLeftOverlayAxis = hasClientOverlay || hasLatencyOverlay || hasLeftLines;
+
+  const computeNice4TickMax = (peak: number): number => {
+    const target = Math.max(peak, 1) * 1.25;
+    if (target <= 16) return Math.max(1, Math.ceil(target / 4)) * 4;
+    if (target <= 40) return Math.ceil(target / 4 / 2) * 2 * 4;
+    if (target <= 100) return Math.ceil(target / 4 / 5) * 5 * 4;
+    return Math.ceil(target / 4 / 10) * 10 * 4;
+  };
 
   const maxClientVal = visibleClients.reduce((m, c) => Math.max(m, c.val), 0);
   const maxLatencyVal = visibleLatency.reduce((m, l) => Math.max(m, l.val), 0);
-  const rawLeftPeak = Math.max(maxClientVal, maxLatencyVal, 1);
-  const leftStep =
-    rawLeftPeak <= 20
-      ? Math.max(1, Math.ceil((rawLeftPeak * 1.2) / 4))
-      : Math.ceil((rawLeftPeak * 1.2) / 4 / 5) * 5;
-  const leftAxisMax = leftStep * 4;
+  const maxLeftLineVal = parsedVisibleLeftLines.reduce(
+    (m, s) => s.visible.reduce((sm, p) => Math.max(sm, p.val), m),
+    0,
+  );
+  const useDedicatedMsAxis = hasLeftLines || leftAxisLabel === "ms";
+  const leftMsAxisMax = computeNice4TickMax(Math.max(maxLeftLineVal, maxLatencyVal, 1));
+  const sharedLeftAxisMax = computeNice4TickMax(Math.max(maxClientVal, maxLatencyVal, 1));
+  const leftAxisMax = useDedicatedMsAxis ? leftMsAxisMax : sharedLeftAxisMax;
+  const clientAxisMax = useDedicatedMsAxis ? computeNice4TickMax(maxClientVal) : sharedLeftAxisMax;
+
+  const leftLineCurves = parsedVisibleLeftLines.map((ll) => {
+    const pts = ll.visible.map((p) => ({
+      x: p.x,
+      y: baselineY - (Math.min(Math.max(0, p.val), leftAxisMax) / leftAxisMax) * plotSpanY,
+      val: p.val,
+    }));
+    const linePath =
+      pts.length >= 2
+        ? pts.map((p, i) => `${i === 0 ? "M" : "L"} ${p.x.toFixed(2)} ${p.y.toFixed(2)}`).join(" ")
+        : "";
+    return {
+      key: ll.key,
+      label: ll.label,
+      color: ll.color,
+      opacity: ll.opacity ?? 0.45,
+      dashArray: ll.dashArray ?? "5 4",
+      pts,
+      linePath,
+    };
+  });
 
   const clientPts = visibleClients.map((c) => ({
     x: c.x,
-    y: baselineY - (Math.min(Math.max(0, c.val), leftAxisMax) / leftAxisMax) * plotSpanY,
+    y: baselineY - (Math.min(Math.max(0, c.val), clientAxisMax) / clientAxisMax) * plotSpanY,
     val: c.val,
   }));
   let clientAreaPath = "";
@@ -3148,9 +3261,58 @@ const DualAreaSparkChart: React.FC<{
       }
     }
 
+    const leftLineVals: Array<{
+      key: string;
+      label: string;
+      color: string;
+      val: number;
+      yFrac: number;
+    }> = [];
+    for (const ll of leftLineCurves) {
+      if (ll.pts.length === 1) {
+        if (Math.abs(hoverSvgX - ll.pts[0].x) <= 24) {
+          leftLineVals.push({
+            key: ll.key,
+            label: ll.label,
+            color: ll.color,
+            val: ll.pts[0].val,
+            yFrac: ll.pts[0].y / height,
+          });
+        }
+      } else if (ll.pts.length >= 2) {
+        if (
+          hoverSvgX >= ll.pts[0].x - 8 &&
+          hoverSvgX <= ll.pts[ll.pts.length - 1].x + 8
+        ) {
+          const clampedX = Math.min(
+            ll.pts[ll.pts.length - 1].x,
+            Math.max(ll.pts[0].x, hoverSvgX),
+          );
+          let idx = 0;
+          while (idx + 1 < ll.pts.length && ll.pts[idx + 1].x < clampedX) {
+            idx++;
+          }
+          const a = ll.pts[idx];
+          const b = ll.pts[Math.min(ll.pts.length - 1, idx + 1)];
+          const spanX = b.x - a.x;
+          const frac = spanX > 0.0001 ? Math.min(1, Math.max(0, (clampedX - a.x) / spanX)) : 0;
+          leftLineVals.push({
+            key: ll.key,
+            label: ll.label,
+            color: ll.color,
+            val: a.val + frac * (b.val - a.val),
+            yFrac: (a.y + frac * (b.y - a.y)) / height,
+          });
+        }
+      }
+    }
+
     const highDensity = extraCurves.length >= 8;
     const tooltipW = highDensity ? 256 : extraCurves.length >= 3 ? 244 : 204;
-    const overlayRowsH = (clientCount != null ? 18 : 0) + (latencyMs != null ? 18 : 0);
+    const overlayRowsH =
+      (clientCount != null ? 18 : 0) +
+      (latencyMs != null ? 18 : 0) +
+      leftLineVals.length * 18;
     const tooltipH = highDensity
       ? 148 + overlayRowsH
       : extraCurves.length >= 3
@@ -3182,6 +3344,7 @@ const DualAreaSparkChart: React.FC<{
       clientCount,
       latencyMs,
       latencyYFrac,
+      leftLineVals,
       extraVals,
     };
   };
@@ -3257,12 +3420,21 @@ const DualAreaSparkChart: React.FC<{
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
           {showLeftOverlayAxis ? (
-            <span
-              className="flex w-10 items-center justify-end pr-2 text-slate-400"
-              title={hasClientOverlay ? "Active Clients & Latency (ms)" : "WAN Latency (ms)"}
-            >
-              {hasClientOverlay ? <Monitor className="h-3.5 w-3.5" /> : "ms"}
-            </span>
+            leftAxisLabel ? (
+              <span
+                className="w-10 pr-2 text-right font-mono-tabular text-[11px] font-medium text-slate-400"
+                title="Ping Latency (ms)"
+              >
+                {leftAxisLabel}
+              </span>
+            ) : (
+              <span
+                className="flex w-10 items-center justify-end pr-2 text-slate-400"
+                title={hasClientOverlay ? "Active Clients & Latency (ms)" : "WAN Latency (ms)"}
+              >
+                {hasClientOverlay ? <Monitor className="h-3.5 w-3.5" /> : "ms"}
+              </span>
+            )
           ) : (
             showYAxis &&
             yAxisPosition === "left" && (
@@ -3315,6 +3487,17 @@ const DualAreaSparkChart: React.FC<{
               ))}
             </>
           )}
+          {leftLineCurves
+            .filter((ll) => ll.pts.length > 0)
+            .map((ll) => (
+              <span key={ll.key} className="flex items-center gap-1.5 text-slate-400">
+                <span
+                  className="inline-block w-3 border-t-2 border-dashed"
+                  style={{ borderColor: ll.color, opacity: Math.min(1, ll.opacity + 0.25) }}
+                />
+                {ll.label}
+              </span>
+            ))}
           {hasClientOverlay && (
             <span className="flex items-center gap-1.5">
               <span className="h-2 w-2 rounded-[2px] bg-slate-400/55 ring-1 ring-slate-400/50" />
@@ -3544,6 +3727,30 @@ const DualAreaSparkChart: React.FC<{
                     vectorEffect="non-scaling-stroke"
                   />
                 )}
+                {leftLineCurves.map((ll) =>
+                  ll.linePath ? (
+                    <path
+                      key={ll.key}
+                      d={ll.linePath}
+                      fill="none"
+                      stroke={ll.color}
+                      strokeOpacity={ll.opacity}
+                      strokeWidth="1.4"
+                      strokeDasharray={ll.dashArray}
+                      strokeLinecap="round"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  ) : ll.pts.length === 1 ? (
+                    <circle
+                      key={ll.key}
+                      cx={Math.min(width - 4, Math.max(4, ll.pts[0].x))}
+                      cy={ll.pts[0].y}
+                      r="2.5"
+                      fill={ll.color}
+                      fillOpacity={ll.opacity}
+                    />
+                  ) : null,
+                )}
                 {inSpline.linePath && (
                   <path
                     d={inSpline.linePath}
@@ -3741,6 +3948,21 @@ const DualAreaSparkChart: React.FC<{
                             }}
                           />
                         )}
+                        {(displayedHover.leftLineVals || []).map((lv) => (
+                          <div
+                            key={lv.key}
+                            className="pointer-events-none absolute h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full ring-2 ring-[#0B101B] motion-reduce:transition-none"
+                            style={{
+                              backgroundColor: lv.color,
+                              left: `${(displayedHover.ratio * 100).toFixed(3)}%`,
+                              top: `${(lv.yFrac * 100).toFixed(3)}%`,
+                              opacity: isHovering ? 0.75 : 0,
+                              transition: smoothPosTransition
+                                ? "left 85ms cubic-bezier(0.22, 1, 0.36, 1), top 85ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease-out"
+                                : "opacity 180ms ease-out",
+                            }}
+                          />
+                        ))}
                         {extraList.map((ev) => (
                           <div
                             key={ev.key}
@@ -3845,6 +4067,23 @@ const DualAreaSparkChart: React.FC<{
                                 </span>
                               </div>
                             )}
+                            {(displayedHover.leftLineVals || []).map((lv) => (
+                              <div key={lv.key} className="flex items-center justify-between gap-2">
+                                <span className="flex items-center gap-1.5 text-slate-300">
+                                  <span
+                                    className="h-2 w-2 rounded-full opacity-80"
+                                    style={{ backgroundColor: lv.color }}
+                                  />
+                                  {lv.label}
+                                </span>
+                                <span
+                                  className="font-mono-tabular font-semibold opacity-90"
+                                  style={{ color: lv.color }}
+                                >
+                                  {lv.val.toFixed(1)} ms
+                                </span>
+                              </div>
+                            ))}
                             {displayedHover.dropLossPct != null && (
                               <div className="flex items-center justify-between gap-2 text-rose-400">
                                 <span className="flex items-center gap-1.5">
@@ -3936,6 +4175,23 @@ const DualAreaSparkChart: React.FC<{
                                 </span>
                               </div>
                             )}
+                            {(displayedHover.leftLineVals || []).map((lv) => (
+                              <div key={lv.key} className="flex items-center justify-between gap-2">
+                                <span className="flex items-center gap-1.5 text-slate-300">
+                                  <span
+                                    className="h-2 w-2 rounded-full opacity-80"
+                                    style={{ backgroundColor: lv.color }}
+                                  />
+                                  {lv.label}
+                                </span>
+                                <span
+                                  className="font-mono-tabular font-semibold opacity-90"
+                                  style={{ color: lv.color }}
+                                >
+                                  {lv.val.toFixed(1)} ms
+                                </span>
+                              </div>
+                            ))}
                             {displayedHover.dropLossPct != null && (
                               <div className="flex items-center justify-between gap-2 text-rose-400">
                                 <span className="flex items-center gap-1.5">
@@ -4343,6 +4599,8 @@ export const App: React.FC = () => {
       tx_bps: number;
       latency_ms: number;
       active_clients?: number | null;
+      cf_rtt_ms?: number | null;
+      gg_rtt_ms?: number | null;
     }>
   >([]);
   const [loadingOverviewRange, setLoadingOverviewRange] = useState(false);
@@ -6864,17 +7122,44 @@ export const App: React.FC = () => {
       return count != null && count > 0 ? { label: pt.time, count } : null;
     })
     .filter((x): x is { label: string; count: number } => x !== null);
-  const overviewLatencySeries = activeOverviewSeries
-    .map((pt) => {
-      const ms =
-        pt.latency_ms != null && pt.latency_ms > 0
-          ? pt.latency_ms
-          : isLiveOverview && gw && gw.wan_latency_ms > 0
-            ? gw.wan_latency_ms
-            : 0;
-      return ms > 0 ? { label: pt.time, ms } : null;
-    })
-    .filter((x): x is { label: string; ms: number } => x !== null);
+  const overviewLeftLines = [
+    {
+      key: "cf",
+      label: "Cloudflare",
+      color: "#F38020",
+      opacity: 0.42,
+      dashArray: "5 4",
+      points: activeOverviewSeries
+        .map((pt) => {
+          const ms =
+            pt.cf_rtt_ms != null && pt.cf_rtt_ms > 0
+              ? pt.cf_rtt_ms
+              : isLiveOverview && wanIcmp?.["1.1.1.1"]?.ok && wanIcmp["1.1.1.1"]?.rtt_ms
+                ? wanIcmp["1.1.1.1"].rtt_ms
+                : 0;
+          return ms > 0 ? { label: pt.time, ms } : null;
+        })
+        .filter((x): x is { label: string; ms: number } => x !== null),
+    },
+    {
+      key: "gg",
+      label: "Google",
+      color: "#34A853",
+      opacity: 0.42,
+      dashArray: "5 4",
+      points: activeOverviewSeries
+        .map((pt) => {
+          const ms =
+            pt.gg_rtt_ms != null && pt.gg_rtt_ms > 0
+              ? pt.gg_rtt_ms
+              : isLiveOverview && wanIcmp?.["8.8.8.8"]?.ok && wanIcmp["8.8.8.8"]?.rtt_ms
+                ? wanIcmp["8.8.8.8"].rtt_ms
+                : 0;
+          return ms > 0 ? { label: pt.time, ms } : null;
+        })
+        .filter((x): x is { label: string; ms: number } => x !== null),
+    },
+  ];
   const filteredHosts = selectedSubnet
     ? hosts.filter((h) => h.subnet_cidr === selectedSubnet)
     : hosts;
@@ -8801,20 +9086,16 @@ export const App: React.FC = () => {
                     </div>
                   </div>
                   <div className="hidden h-10 w-px bg-slate-800/90 md:block" aria-hidden="true" />
-                  {(["1.1.1.1", "8.8.8.8"] as const).map((host) => {
-                    const probe = wanIcmp?.[host];
+                  {(
+                    [
+                      { ip: "1.1.1.1" as const, name: "Cloudflare" },
+                      { ip: "8.8.8.8" as const, name: "Google" },
+                    ] as const
+                  ).map((target) => {
+                    const probe = wanIcmp?.[target.ip];
                     const ok = Boolean(probe?.ok && probe.rtt_ms != null);
                     const rtt = probe?.rtt_ms;
-                    const dotClass =
-                      probe == null
-                        ? "bg-slate-500"
-                        : !probe.ok
-                          ? "bg-rose-500"
-                          : (rtt ?? 0) >= 150
-                            ? "bg-rose-400"
-                            : (rtt ?? 0) >= 50
-                              ? "bg-amber-400"
-                              : "bg-emerald-400";
+                    const tooltipText = `${target.name} - ${target.ip}`;
                     const valClass =
                       probe == null
                         ? "text-slate-500"
@@ -8826,16 +9107,22 @@ export const App: React.FC = () => {
                               ? "text-amber-400"
                               : "text-emerald-400";
                     return (
-                      <div key={host} className="min-w-[98px] shrink-0">
-                        <span className="flex items-center gap-1.5 font-mono-tabular text-[11px] font-medium tracking-wider text-slate-400">
-                          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
-                          ICMP {host}
-                        </span>
-                        <div className="mt-0.5 flex items-baseline whitespace-nowrap font-mono-tabular">
+                      <div
+                        key={target.ip}
+                        title={tooltipText}
+                        aria-label={tooltipText}
+                        className="group relative flex shrink-0 items-center gap-2 rounded-md border border-slate-800/70 bg-[#111827]/70 px-2.5 py-1.5"
+                      >
+                        {target.ip === "1.1.1.1" ? (
+                          <CloudflareIcon className="h-5 w-5 shrink-0" />
+                        ) : (
+                          <GoogleIcon className="h-4 w-4 shrink-0" />
+                        )}
+                        <div className="flex items-baseline whitespace-nowrap font-mono-tabular">
                           {ok && rtt != null ? (
                             <>
                               <span
-                                className={`inline-block w-[5ch] text-right text-xl sm:text-2xl font-bold tracking-tight ${valClass}`}
+                                className={`inline-block w-[5ch] text-right text-lg sm:text-xl font-bold tracking-tight ${valClass}`}
                               >
                                 {rtt.toFixed(1)}
                               </span>
@@ -8844,15 +9131,18 @@ export const App: React.FC = () => {
                               </span>
                             </>
                           ) : probe && !probe.ok ? (
-                            <span className="inline-block w-[7.5ch] text-left text-base font-semibold text-rose-400">
+                            <span className="inline-block w-[7.5ch] text-left text-sm font-semibold text-rose-400">
                               Timeout
                             </span>
                           ) : (
-                            <span className="inline-block w-[7.5ch] text-left text-xl sm:text-2xl font-bold text-slate-500">
+                            <span className="inline-block w-[7.5ch] text-left text-lg sm:text-xl font-bold text-slate-500">
                               —
                             </span>
                           )}
                         </div>
+                        <span className="pointer-events-none absolute -top-8 left-1/2 z-30 -translate-x-1/2 whitespace-nowrap rounded-md border border-slate-700 bg-[#090D16] px-2 py-1 font-mono-tabular text-[11px] font-medium text-slate-200 opacity-0 shadow-lg transition-opacity duration-150 group-hover:opacity-100">
+                          {tooltipText}
+                        </span>
                       </div>
                     );
                   })}
@@ -8899,7 +9189,8 @@ export const App: React.FC = () => {
                 primaryColor="#38BDF8"
                 secondaryColor="#A78BFA"
                 clientBars={overviewClientBars}
-                latencySeries={overviewLatencySeries}
+                leftAxisLabel="ms"
+                leftLines={overviewLeftLines}
                 liveMode={isLiveOverview}
                 liveWindowMs={120_000}
                 windowMs={

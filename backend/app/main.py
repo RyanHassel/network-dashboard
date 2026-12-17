@@ -3260,6 +3260,56 @@ async def _query_overview_traffic_series(
                     if float(row.get("latency_ms") or 0.0) <= 0.0 and float(best_row.get("latency_ms") or 0.0) > 0.0:
                         row["latency_ms"] = float(best_row["latency_ms"])
 
+    if wan_rows:
+        try:
+            wan_icmp_rows = await conn.fetch(
+                f"""
+                SELECT time_bucket('{sql_bucket}', time) AS bucket,
+                       AVG(rtt_ms) FILTER (
+                           WHERE device_ip = '1.1.1.1' AND is_reachable AND rtt_ms IS NOT NULL
+                       ) AS cf_rtt_ms,
+                       AVG(rtt_ms) FILTER (
+                           WHERE device_ip = '8.8.8.8' AND is_reachable AND rtt_ms IS NOT NULL
+                       ) AS gg_rtt_ms
+                FROM icmp_metrics_raw
+                WHERE device_ip IN ('1.1.1.1', '8.8.8.8')
+                  AND time > NOW() - INTERVAL '{sql_interval}'
+                GROUP BY bucket
+                ORDER BY bucket ASC
+                """
+            )
+        except Exception:
+            wan_icmp_rows = []
+
+        if wan_icmp_rows:
+            icmp_pts = [
+                (r["bucket"].timestamp(), r)
+                for r in wan_icmp_rows
+                if r.get("bucket") is not None
+            ]
+            max_icmp_diff = max(float(bucket_sec) * 1.5, 600.0)
+            ii = 0
+            n_icmp = len(icmp_pts)
+            for row in wan_rows:
+                b_dt = row.get("bucket")
+                if b_dt is None:
+                    continue
+                target_ts = b_dt.timestamp()
+                while ii + 1 < n_icmp and icmp_pts[ii + 1][0] <= target_ts:
+                    ii += 1
+                best_row = icmp_pts[ii][1]
+                best_diff = abs(icmp_pts[ii][0] - target_ts)
+                if ii + 1 < n_icmp:
+                    next_diff = abs(icmp_pts[ii + 1][0] - target_ts)
+                    if next_diff < best_diff:
+                        best_diff = next_diff
+                        best_row = icmp_pts[ii + 1][1]
+                if best_diff <= max_icmp_diff:
+                    if best_row.get("cf_rtt_ms") is not None:
+                        row["cf_rtt_ms"] = float(best_row["cf_rtt_ms"])
+                    if best_row.get("gg_rtt_ms") is not None:
+                        row["gg_rtt_ms"] = float(best_row["gg_rtt_ms"])
+
     series = [
         {
             "time": r["bucket"].isoformat(),
@@ -3267,6 +3317,8 @@ async def _query_overview_traffic_series(
             "tx_bps": round(float(r["tx_bps"] or 0.0), 1),
             "latency_ms": round(float(r["latency_ms"] or 0.0), 2),
             "active_clients": int(r["active_clients"]) if r.get("active_clients") is not None else None,
+            "cf_rtt_ms": round(float(r["cf_rtt_ms"]), 2) if r.get("cf_rtt_ms") is not None else None,
+            "gg_rtt_ms": round(float(r["gg_rtt_ms"]), 2) if r.get("gg_rtt_ms") is not None else None,
         }
         for r in wan_rows
     ]

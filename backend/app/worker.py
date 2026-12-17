@@ -264,12 +264,13 @@ async def scanner_loop(
 
 
 async def wan_icmp_loop(
+    pool: asyncpg.Pool,
     redis_client: aioredis.Redis,
     wan_icmp_cache: Dict[str, Any],
     stop_event: asyncio.Event,
 ) -> None:
-    """Continuously measures live ICMP latency to 1.1.1.1 and 8.8.8.8 for the Overview bar."""
-    logger.info("Starting WAN ICMP probe loop for 1.1.1.1 and 8.8.8.8 (interval=2s)")
+    """Continuously measures ICMP latency to 1.1.1.1 and 8.8.8.8 every 15s and stores history."""
+    logger.info("Starting WAN ICMP probe loop for 1.1.1.1 and 8.8.8.8 (interval=15s)")
     while not stop_event.is_set():
         tick_start = time.monotonic()
         try:
@@ -285,7 +286,22 @@ async def wan_icmp_loop(
             wan_icmp_cache.clear()
             wan_icmp_cache.update(payload)
             try:
-                await redis_client.set("netdash:live:wan_icmp", json.dumps(payload), ex=30)
+                async with pool.acquire() as conn:
+                    await conn.executemany(
+                        """
+                        INSERT INTO icmp_metrics_raw (
+                            time, device_ip, is_reachable, rtt_ms, packet_loss_pct
+                        ) VALUES (NOW(), $1, $2, $3, $4)
+                        """,
+                        [
+                            ("1.1.1.1", bool(cf_ok), cf_rtt, 0.0 if cf_ok else 100.0),
+                            ("8.8.8.8", bool(gg_ok), gg_rtt, 0.0 if gg_ok else 100.0),
+                        ],
+                    )
+            except Exception as exc:
+                logger.debug("Failed to persist WAN ICMP samples: %s", exc)
+            try:
+                await redis_client.set("netdash:live:wan_icmp", json.dumps(payload), ex=90)
                 await publish_event(redis_client, "wan_icmp_tick", payload)
             except Exception as exc:
                 logger.debug("Failed to publish WAN ICMP probe: %s", exc)
@@ -293,7 +309,7 @@ async def wan_icmp_loop(
             logger.debug("Error in wan_icmp_loop: %s", exc)
 
         elapsed = time.monotonic() - tick_start
-        remaining = max(0.2, 2.0 - elapsed)
+        remaining = max(0.5, 15.0 - elapsed)
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=remaining)
         except asyncio.TimeoutError:
@@ -481,6 +497,14 @@ async def live_traffic_loop(
                 if sample is not None:
                     if wan_icmp_cache:
                         sample["wan_icmp"] = dict(wan_icmp_cache)
+                        cf_probe = wan_icmp_cache.get("1.1.1.1") or {}
+                        gg_probe = wan_icmp_cache.get("8.8.8.8") or {}
+                        sample["cf_rtt_ms"] = (
+                            cf_probe.get("rtt_ms") if cf_probe.get("ok") else None
+                        )
+                        sample["gg_rtt_ms"] = (
+                            gg_probe.get("rtt_ms") if gg_probe.get("ok") else None
+                        )
                     encoded = json.dumps(sample)
                     await redis_client.lpush("netdash:live:traffic", encoded)
                     await redis_client.ltrim("netdash:live:traffic", 0, 239)
@@ -703,7 +727,7 @@ async def main() -> None:
         snmp_loop(snmp_poller, pool, redis_client, worker_state, stop_event, snmp_trigger),
         icmp_loop(icmp_poller, pool, redis_client, worker_state, stop_event, icmp_trigger),
         scanner_loop(subnet_scanner, pool, redis_client, worker_state, stop_event, scan_trigger),
-        wan_icmp_loop(redis_client, wan_icmp_cache, stop_event),
+        wan_icmp_loop(pool, redis_client, wan_icmp_cache, stop_event),
         live_traffic_loop(
             unifi_collector,
             snmp_poller,
