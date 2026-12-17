@@ -9447,7 +9447,6 @@ export const App: React.FC = () => {
             {(() => {
               const ta = overview?.top_applications;
               const rawItems = ta?.items || [];
-              if (!ta || (!ta.has_controller && rawItems.length === 0)) return null;
 
               const catColors = [
                 "#38BDF8",
@@ -9509,7 +9508,7 @@ export const App: React.FC = () => {
 
               const grandTotal = Math.max(
                 1,
-                ta.total_bytes || rawItems.reduce((s, r) => s + r.total_bytes, 0),
+                ta?.total_bytes || rawItems.reduce((s, r) => s + r.total_bytes, 0),
               );
               const allRows =
                 topAppsView === "categories"
@@ -9539,11 +9538,11 @@ export const App: React.FC = () => {
                     <div>
                       <div className="flex flex-wrap items-center gap-2">
                         <h3 className="text-sm font-semibold text-white">Top Applications</h3>
-                        {rawItems.length > 0 && (
-                          <span className="rounded border border-slate-700/80 bg-[#090D16] px-2 py-0.5 font-mono-tabular text-[11px] text-slate-300">
-                            {formatBytes(Math.round(ta.total_bytes))} • {ta.total_apps || rawItems.length} apps
-                          </span>
-                        )}
+                      {rawItems.length > 0 && ta && (
+                        <span className="rounded border border-slate-700/80 bg-[#090D16] px-2 py-0.5 font-mono-tabular text-[11px] text-slate-300">
+                          {formatBytes(Math.round(ta.total_bytes))} • {ta.total_apps || rawItems.length} apps
+                        </span>
+                      )}
                       </div>
                       <p className="mt-0.5 text-xs text-slate-400">
                         UniFi Dream Machine Deep Packet Inspection (DPI) traffic breakdown
@@ -9649,9 +9648,24 @@ export const App: React.FC = () => {
                       })}
                     </div>
                   ) : (
-                    <div className="rounded-lg border border-slate-800/80 bg-[#090D16] px-4 py-3 text-xs text-slate-400">
-                      {ta.status?.message ||
-                        "Waiting for next UniFi controller poll cycle to collect DPI application traffic. Ensure Traffic Identification is enabled in UniFi Network Settings."}
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800/80 bg-[#090D16] px-4 py-3 text-xs text-slate-400">
+                      <span>
+                        {ta?.has_controller
+                          ? ta.status?.message ||
+                            "Waiting for next UniFi controller poll cycle to collect DPI application traffic. Ensure Traffic Identification is enabled in UniFi Network Settings."
+                          : "Connect your UniFi Dream Machine in Targets & SNMP to collect Traffic Identification (DPI) top applications and category breakdowns."}
+                      </span>
+                      <a
+                        href="/targets"
+                        onClick={(e) => {
+                          if (isModifiedClick(e)) return;
+                          e.preventDefault();
+                          navigateToTab("targets");
+                        }}
+                        className="shrink-0 rounded-md border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-700"
+                      >
+                        {ta?.has_controller ? "Check UniFi Config" : "Configure UniFi Controller"}
+                      </a>
                     </div>
                   )}
                 </div>

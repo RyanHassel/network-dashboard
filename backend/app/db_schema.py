@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 from typing import Any, Dict, Iterable, List, Tuple
 
 import asyncpg
@@ -510,6 +511,43 @@ async def ensure_dynamic_config_tables(
                     ON CONFLICT (name) DO NOTHING
                     """
                 )
+
+            env_unifi_host = (os.getenv("UNIFI_HOST") or "").strip()
+            env_unifi_key = (os.getenv("UNIFI_API_KEY") or "").strip()
+            if (
+                env_unifi_host
+                and env_unifi_key
+                and not env_unifi_key.startswith("your_")
+            ):
+                ctrl_count = await conn.fetchval(
+                    "SELECT COUNT(*) FROM unifi_controllers_config"
+                )
+                if not ctrl_count:
+                    env_unifi_site = (os.getenv("UNIFI_SITE") or "default").strip() or "default"
+                    env_verify_ssl = (
+                        (os.getenv("UNIFI_VERIFY_SSL") or "false").strip().lower()
+                        in ("1", "true", "yes", "on")
+                    )
+                    try:
+                        env_poll_sec = max(
+                            10, int(os.getenv("UNIFI_POLL_INTERVAL", "30") or 30)
+                        )
+                    except (TypeError, ValueError):
+                        env_poll_sec = 30
+                    await conn.execute(
+                        """
+                        INSERT INTO unifi_controllers_config (
+                            name, host, api_key, site_name, verify_ssl, poll_interval, enabled
+                        ) VALUES ($1, $2, $3, $4, $5, $6, TRUE)
+                        ON CONFLICT (host) DO NOTHING
+                        """,
+                        "UDM Pro",
+                        env_unifi_host,
+                        env_unifi_key,
+                        env_unifi_site,
+                        env_verify_ssl,
+                        env_poll_sec,
+                    )
         finally:
             try:
                 await conn.execute("SELECT pg_advisory_unlock($1)", ddl_lock_id)

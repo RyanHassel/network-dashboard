@@ -3234,9 +3234,9 @@ async def _query_overview_traffic_series(
 
         if overlay_rows:
             overlay_pts = [
-                (r["bucket"].timestamp(), r)
+                (r["bucket"].timestamp(), dict(r))
                 for r in overlay_rows
-                if r.get("bucket") is not None
+                if r["bucket"] is not None
             ]
             max_overlay_diff = max(float(bucket_sec) * 1.5, 600.0)
             oi = 0
@@ -3284,9 +3284,9 @@ async def _query_overview_traffic_series(
 
         if wan_icmp_rows:
             icmp_pts = [
-                (r["bucket"].timestamp(), r)
+                (r["bucket"].timestamp(), dict(r))
                 for r in wan_icmp_rows
-                if r.get("bucket") is not None
+                if r["bucket"] is not None
             ]
             max_icmp_diff = max(float(bucket_sec) * 1.5, 600.0)
             ii = 0
@@ -3657,7 +3657,8 @@ async def _query_top_applications(
         rows = []
 
     items: List[Dict[str, Any]] = []
-    for r in rows:
+    for rec in rows:
+        r = dict(rec)
         t_bytes = int(r["total_bytes"] or 0)
         share_pct = round((t_bytes / grand_total) * 100.0, 1) if grand_total > 0 else 0.0
         items.append(
