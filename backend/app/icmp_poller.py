@@ -56,6 +56,37 @@ def parse_ping_output(stdout: str, returncode: int) -> Tuple[bool, Optional[floa
     return is_reachable, avg_rtt, round(loss_pct, 1)
 
 
+async def ping_once(ip: str, timeout_sec: float = 1.5) -> Tuple[bool, Optional[float]]:
+    """Executes a single-packet ICMP echo probe and returns (is_reachable, rtt_ms)."""
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ping",
+            "-n",
+            "-c",
+            "1",
+            "-W",
+            "1",
+            ip,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+        ok, rtt_ms, _loss = parse_ping_output(
+            out.decode("utf-8", errors="ignore"),
+            proc.returncode if proc.returncode is not None else 1,
+        )
+        return ok, rtt_ms
+    except Exception as exc:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        logger.debug("Single ICMP ping failed for %s: %s", ip, exc)
+        return False, None
+
+
 async def resolve_reverse_dns(ip: str, timeout: float = 1.5) -> Optional[str]:
     """Resolves a reverse-DNS PTR hostname for ip, returning None if unresolved or equal to ip."""
     clean_ip = str(ip or "").strip()

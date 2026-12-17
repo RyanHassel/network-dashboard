@@ -1694,12 +1694,24 @@ interface GatewayMetrics {
   online_devices: number;
 }
 
+interface WanIcmpProbeResult {
+  ok: boolean;
+  rtt_ms: number | null;
+}
+
+interface WanIcmpStatus {
+  "1.1.1.1"?: WanIcmpProbeResult;
+  "8.8.8.8"?: WanIcmpProbeResult;
+  updated_at?: string;
+}
+
 interface LiveTrafficSample {
   time: string;
   rx_bps: number;
   tx_bps: number;
   latency_ms?: number;
   active_clients?: number | null;
+  wan_icmp?: WanIcmpStatus | null;
   source?: string;
   device_count?: number;
 }
@@ -1718,6 +1730,7 @@ interface OverviewPayload {
   overview_graph_settings?: OverviewGraphSettings;
   overview_graph_source?: OverviewGraphSourceMeta;
   live_series?: LiveTrafficSample[];
+  wan_icmp?: WanIcmpStatus | null;
   unifi_devices: Array<{
     device_id?: number | null;
     mac: string;
@@ -1838,91 +1851,75 @@ const AnimatedBpsValue: React.FC<{
   unitClassName?: string;
 }> = ({ bps, valueClassName = "", unitClassName = "" }) => {
   const [displayBps, setDisplayBps] = useState<number>(bps ?? 0);
-  const displayedRef = useRef<number>(bps ?? 0);
-  const targetRef = useRef<number>(bps ?? 0);
+  const latestBpsRef = useRef<number>(bps ?? 0);
   const hasInitialRef = useRef<boolean>(bps !== null);
-  const rafIdRef = useRef<number>(0);
+  const lastCommitAtRef = useRef<number>(0);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     if (bps === null) {
-      if (rafIdRef.current) {
-        window.cancelAnimationFrame(rafIdRef.current);
-        rafIdRef.current = 0;
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
       }
       hasInitialRef.current = false;
       return;
     }
 
-    const nextTarget = Math.max(0, Number(bps) || 0);
-    targetRef.current = nextTarget;
+    const nextVal = Math.max(0, Number(bps) || 0);
+    latestBpsRef.current = nextVal;
 
-    const reducedMotion =
-      typeof window !== "undefined" &&
-      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-
-    if (!hasInitialRef.current || reducedMotion) {
+    if (!hasInitialRef.current) {
       hasInitialRef.current = true;
-      displayedRef.current = nextTarget;
-      setDisplayBps(nextTarget);
-      return;
-    }
-
-    if (Math.abs(nextTarget - displayedRef.current) <= Math.max(1, nextTarget * 0.002)) {
-      displayedRef.current = nextTarget;
-      setDisplayBps(nextTarget);
-      return;
-    }
-
-    if (rafIdRef.current) return;
-
-    let lastTime = performance.now();
-    const step = (now: number) => {
-      const dtMs = Math.min(64, Math.max(0, now - lastTime));
-      lastTime = now;
-      const target = targetRef.current;
-      const cur = displayedRef.current;
-      const diff = target - cur;
-      const thresh = Math.max(1, target * 0.002);
-
-      if (Math.abs(diff) <= thresh) {
-        displayedRef.current = target;
-        setDisplayBps(target);
-        rafIdRef.current = 0;
-        return;
-      }
-
-      const alpha = 1 - Math.exp(-dtMs / 160);
-      const nextVal = cur + diff * alpha;
-      displayedRef.current = nextVal;
+      lastCommitAtRef.current = Date.now();
       setDisplayBps(nextVal);
-      rafIdRef.current = window.requestAnimationFrame(step);
-    };
+      return;
+    }
 
-    rafIdRef.current = window.requestAnimationFrame(step);
+    const elapsed = Date.now() - lastCommitAtRef.current;
+    if (elapsed >= 950) {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      lastCommitAtRef.current = Date.now();
+      setDisplayBps(nextVal);
+      return;
+    }
+
+    if (timerRef.current === null) {
+      const waitMs = Math.max(50, 1000 - elapsed);
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
+        lastCommitAtRef.current = Date.now();
+        setDisplayBps(latestBpsRef.current);
+      }, waitMs);
+    }
   }, [bps]);
 
   useEffect(() => {
     return () => {
-      if (rafIdRef.current) {
-        window.cancelAnimationFrame(rafIdRef.current);
-        rafIdRef.current = 0;
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
       }
     };
   }, []);
 
   if (bps === null) {
     return (
-      <span className="inline-flex items-baseline gap-1.5 font-mono-tabular">
-        <span className={valueClassName}>—</span>
+      <span className="inline-flex items-baseline gap-1.5 whitespace-nowrap font-mono-tabular">
+        <span className={`inline-block w-[6.5ch] text-right ${valueClassName}`}>—</span>
+        <span className={`inline-block w-[4.5ch] text-left ${unitClassName}`}>&nbsp;</span>
       </span>
     );
   }
 
   const parts = formatBpsParts(displayBps);
   return (
-    <span className="inline-flex items-baseline gap-1.5 font-mono-tabular">
-      <span className={valueClassName}>{parts.value}</span>
-      <span className={unitClassName}>{parts.unit}</span>
+    <span className="inline-flex items-baseline gap-1.5 whitespace-nowrap font-mono-tabular">
+      <span className={`inline-block w-[6.5ch] text-right ${valueClassName}`}>{parts.value}</span>
+      <span className={`inline-block w-[4.5ch] text-left ${unitClassName}`}>{parts.unit}</span>
     </span>
   );
 };
@@ -4338,6 +4335,7 @@ export const App: React.FC = () => {
   const overviewGraphModeRef = useRef<OverviewRangeKey>(overviewGraphMode);
   overviewGraphModeRef.current = overviewGraphMode;
   const [liveTrafficSeries, setLiveTrafficSeries] = useState<LiveTrafficSample[]>([]);
+  const [wanIcmp, setWanIcmp] = useState<WanIcmpStatus | null>(null);
   const [overviewHistorySeries, setOverviewHistorySeries] = useState<
     Array<{
       time: string;
@@ -5892,6 +5890,9 @@ export const App: React.FC = () => {
         if (data.live_series && data.live_series.length > 0) {
           setLiveTrafficSeries((prev) => mergeLiveTrafficSamples(prev, data.live_series!));
         }
+        if (data.wan_icmp) {
+          setWanIcmp(data.wan_icmp);
+        }
       }
     } catch {
       // ignore
@@ -6664,6 +6665,12 @@ export const App: React.FC = () => {
           const msg = JSON.parse(ev.data);
           if (msg.type === "traffic_tick" && msg.data?.time) {
             setLiveTrafficSeries((prev) => mergeLiveTrafficSamples(prev, [msg.data]));
+            if (msg.data.wan_icmp) {
+              setWanIcmp(msg.data.wan_icmp);
+            }
+          }
+          if (msg.type === "wan_icmp_tick" && msg.data) {
+            setWanIcmp(msg.data);
           }
           if (msg.type === "unifi_update") {
             fetchOverview();
@@ -6708,6 +6715,9 @@ export const App: React.FC = () => {
         const data = await r.json();
         if (Array.isArray(data.live_series) && data.live_series.length > 0) {
           setLiveTrafficSeries((prev) => mergeLiveTrafficSamples(prev, data.live_series));
+        }
+        if (data.wan_icmp) {
+          setWanIcmp(data.wan_icmp);
         }
       } catch {
         // ignore
@@ -8762,8 +8772,8 @@ export const App: React.FC = () => {
                 </div>
               </div>
               <div className="mb-4 flex flex-wrap items-center justify-between gap-4 rounded-lg border border-slate-800/80 bg-[#090D16] px-4 py-3">
-                <div className="flex flex-wrap items-center gap-6 sm:gap-10">
-                  <div>
+                <div className="flex flex-wrap items-center gap-5 sm:gap-8">
+                  <div className="min-w-[168px] shrink-0">
                     <span className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-slate-400">
                       <ArrowDown className="h-3.5 w-3.5 text-sky-400" />
                       Download
@@ -8777,7 +8787,7 @@ export const App: React.FC = () => {
                     </div>
                   </div>
                   <div className="hidden h-10 w-px bg-slate-800/90 sm:block" aria-hidden="true" />
-                  <div>
+                  <div className="min-w-[168px] shrink-0">
                     <span className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-slate-400">
                       <ArrowUp className="h-3.5 w-3.5 text-violet-400" />
                       Upload
@@ -8790,31 +8800,89 @@ export const App: React.FC = () => {
                       />
                     </div>
                   </div>
+                  <div className="hidden h-10 w-px bg-slate-800/90 md:block" aria-hidden="true" />
+                  {(["1.1.1.1", "8.8.8.8"] as const).map((host) => {
+                    const probe = wanIcmp?.[host];
+                    const ok = Boolean(probe?.ok && probe.rtt_ms != null);
+                    const rtt = probe?.rtt_ms;
+                    const dotClass =
+                      probe == null
+                        ? "bg-slate-500"
+                        : !probe.ok
+                          ? "bg-rose-500"
+                          : (rtt ?? 0) >= 150
+                            ? "bg-rose-400"
+                            : (rtt ?? 0) >= 50
+                              ? "bg-amber-400"
+                              : "bg-emerald-400";
+                    const valClass =
+                      probe == null
+                        ? "text-slate-500"
+                        : !probe.ok
+                          ? "text-rose-400"
+                          : (rtt ?? 0) >= 150
+                            ? "text-rose-400"
+                            : (rtt ?? 0) >= 50
+                              ? "text-amber-400"
+                              : "text-emerald-400";
+                    return (
+                      <div key={host} className="min-w-[98px] shrink-0">
+                        <span className="flex items-center gap-1.5 font-mono-tabular text-[11px] font-medium tracking-wider text-slate-400">
+                          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
+                          ICMP {host}
+                        </span>
+                        <div className="mt-0.5 flex items-baseline whitespace-nowrap font-mono-tabular">
+                          {ok && rtt != null ? (
+                            <>
+                              <span
+                                className={`inline-block w-[5ch] text-right text-xl sm:text-2xl font-bold tracking-tight ${valClass}`}
+                              >
+                                {rtt.toFixed(1)}
+                              </span>
+                              <span className="ml-1 inline-block w-[2.5ch] text-left text-xs font-semibold text-slate-400">
+                                ms
+                              </span>
+                            </>
+                          ) : probe && !probe.ok ? (
+                            <span className="inline-block w-[7.5ch] text-left text-base font-semibold text-rose-400">
+                              Timeout
+                            </span>
+                          ) : (
+                            <span className="inline-block w-[7.5ch] text-left text-xl sm:text-2xl font-bold text-slate-500">
+                              —
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-5">
+                <div className="flex flex-wrap items-center gap-5 shrink-0">
                   {currentLatencyMs !== null && currentLatencyMs > 0 && (
-                    <div>
+                    <div className="min-w-[82px] shrink-0">
                       <div className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
-                        Latency
+                        Gateway Ping
                       </div>
-                      <div className="mt-0.5 font-mono-tabular text-base font-semibold text-amber-400">
-                        {currentLatencyMs.toFixed(1)}{" "}
-                        <span className="text-xs font-medium text-amber-300/75">ms</span>
+                      <div className="mt-0.5 whitespace-nowrap font-mono-tabular text-base font-semibold text-amber-400">
+                        <span className="inline-block w-[5ch] text-right">
+                          {currentLatencyMs.toFixed(1)}
+                        </span>
+                        <span className="ml-1 text-xs font-medium text-amber-300/75">ms</span>
                       </div>
                     </div>
                   )}
                   {latestClients !== null && latestClients > 0 && (
-                    <div>
+                    <div className="min-w-[90px] shrink-0">
                       <div className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
                         Active Clients
                       </div>
-                      <div className="mt-0.5 font-mono-tabular text-base font-semibold text-slate-200">
-                        {latestClients}
+                      <div className="mt-0.5 whitespace-nowrap font-mono-tabular text-base font-semibold text-slate-200">
+                        <span className="inline-block w-[4ch] text-right">{latestClients}</span>
                       </div>
                     </div>
                   )}
-                  <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 font-mono-tabular text-[10px] font-semibold uppercase tracking-wider text-emerald-400">
+                  <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 font-mono-tabular text-[10px] font-semibold uppercase tracking-wider text-emerald-400">
                     <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
                     LIVE • 1s
                   </span>

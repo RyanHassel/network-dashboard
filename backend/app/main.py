@@ -550,6 +550,24 @@ async def _read_live_traffic_series(limit: int = 120) -> List[Dict[str, Any]]:
     return series
 
 
+async def _read_wan_icmp() -> Optional[Dict[str, Any]]:
+    """Reads latest live ICMP probe results for 1.1.1.1 and 8.8.8.8 from Redis."""
+    if redis_client is None:
+        return None
+    try:
+        raw = await asyncio.wait_for(
+            redis_client.get("netdash:live:wan_icmp"),
+            timeout=0.5,
+        )
+        if raw:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+    except Exception:
+        pass
+    return None
+
+
 async def _inspect_git_update(do_fetch: bool = False) -> Dict[str, Any]:
     """Inspects /opt/netdash-repo for available commits on origin/main without auto-installing."""
     if not (REPO_MOUNT_DIR / ".git").exists():
@@ -3361,6 +3379,7 @@ async def get_pulse_overview(
         "overview_graph_settings": overview_graph_settings,
         "overview_graph_source": overview_graph_source,
         "live_series": await _read_live_traffic_series(120),
+        "wan_icmp": await _read_wan_icmp(),
         "unifi_devices": devices_list,
         "snmp_devices": snmp_list,
         "scanner_summary": dict(host_counts) if host_counts else {"online_hosts": 0, "total_discovered": 0},
@@ -3372,7 +3391,10 @@ async def get_pulse_overview(
 async def get_overview_live_series(
     limit: int = Query(default=120, ge=10, le=240),
 ) -> Dict[str, Any]:
-    return {"live_series": await _read_live_traffic_series(limit)}
+    return {
+        "live_series": await _read_live_traffic_series(limit),
+        "wan_icmp": await _read_wan_icmp(),
+    }
 
 
 @app.get("/api/overview/traffic")

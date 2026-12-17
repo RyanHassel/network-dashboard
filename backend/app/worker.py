@@ -8,14 +8,14 @@ import re
 import signal
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import asyncpg
 import httpx
 import redis.asyncio as aioredis
 
 from app.db_schema import ensure_dynamic_config_tables, run_startup_maintenance
-from app.icmp_poller import ICMPPoller
+from app.icmp_poller import ICMPPoller, ping_once
 from app.scanner import SubnetScanner
 from app.snmp_poller import SNMPPoller
 from app.unifi import UniFiCollector
@@ -263,6 +263,43 @@ async def scanner_loop(
             task.cancel()
 
 
+async def wan_icmp_loop(
+    redis_client: aioredis.Redis,
+    wan_icmp_cache: Dict[str, Any],
+    stop_event: asyncio.Event,
+) -> None:
+    """Continuously measures live ICMP latency to 1.1.1.1 and 8.8.8.8 for the Overview bar."""
+    logger.info("Starting WAN ICMP probe loop for 1.1.1.1 and 8.8.8.8 (interval=2s)")
+    while not stop_event.is_set():
+        tick_start = time.monotonic()
+        try:
+            (cf_ok, cf_rtt), (gg_ok, gg_rtt) = await asyncio.gather(
+                ping_once("1.1.1.1"),
+                ping_once("8.8.8.8"),
+            )
+            payload = {
+                "1.1.1.1": {"ok": bool(cf_ok), "rtt_ms": cf_rtt},
+                "8.8.8.8": {"ok": bool(gg_ok), "rtt_ms": gg_rtt},
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+            wan_icmp_cache.clear()
+            wan_icmp_cache.update(payload)
+            try:
+                await redis_client.set("netdash:live:wan_icmp", json.dumps(payload), ex=30)
+                await publish_event(redis_client, "wan_icmp_tick", payload)
+            except Exception as exc:
+                logger.debug("Failed to publish WAN ICMP probe: %s", exc)
+        except Exception as exc:
+            logger.debug("Error in wan_icmp_loop: %s", exc)
+
+        elapsed = time.monotonic() - tick_start
+        remaining = max(0.2, 2.0 - elapsed)
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=remaining)
+        except asyncio.TimeoutError:
+            pass
+
+
 async def live_traffic_loop(
     unifi_collector: UniFiCollector,
     snmp_poller: SNMPPoller,
@@ -271,6 +308,7 @@ async def live_traffic_loop(
     worker_state: Dict[str, Any],
     stop_event: asyncio.Event,
     live_reload_trigger: asyncio.Event,
+    wan_icmp_cache: Optional[Dict[str, Any]] = None,
 ) -> None:
     """High-frequency traffic streamer publishing 2s live RX/TX samples to Redis + WebSocket."""
     logger.info("Starting live traffic streamer loop (interval=%.1fs)", LIVE_TRAFFIC_INTERVAL)
@@ -441,6 +479,8 @@ async def live_traffic_loop(
                         sample = await snmp_poller.poll_live_traffic(snmp_targets, db_ignore_indices)
 
                 if sample is not None:
+                    if wan_icmp_cache:
+                        sample["wan_icmp"] = dict(wan_icmp_cache)
                     encoded = json.dumps(sample)
                     await redis_client.lpush("netdash:live:traffic", encoded)
                     await redis_client.ltrim("netdash:live:traffic", 0, 239)
@@ -655,12 +695,15 @@ async def main() -> None:
         },
     }
 
+    wan_icmp_cache: Dict[str, Any] = {}
+
     await asyncio.gather(
         heartbeat_loop(redis_client, worker_state, stop_event),
         unifi_loop(unifi_collector, pool, redis_client, worker_state, stop_event, unifi_trigger),
         snmp_loop(snmp_poller, pool, redis_client, worker_state, stop_event, snmp_trigger),
         icmp_loop(icmp_poller, pool, redis_client, worker_state, stop_event, icmp_trigger),
         scanner_loop(subnet_scanner, pool, redis_client, worker_state, stop_event, scan_trigger),
+        wan_icmp_loop(redis_client, wan_icmp_cache, stop_event),
         live_traffic_loop(
             unifi_collector,
             snmp_poller,
@@ -669,6 +712,7 @@ async def main() -> None:
             worker_state,
             stop_event,
             live_reload_trigger,
+            wan_icmp_cache,
         ),
         command_listener_loop(
             redis_client,
