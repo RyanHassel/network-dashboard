@@ -2,13 +2,15 @@ from datetime import datetime, timezone
 import ipaddress
 import json
 import logging
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 import asyncpg
 import httpx
 
 from app.db_schema import ensure_device_ids
+from app.unifi_dpi import resolve_dpi_names
 
 logger = logging.getLogger("netdash.unifi")
 
@@ -42,6 +44,326 @@ def _safe_opt_int(val: Any) -> Optional[int]:
 
 class UniFiCollector:
     """Polls optional UniFi controllers configured in unifi_controllers_config."""
+
+    def __init__(self) -> None:
+        self._dpi_dict_cache: Dict[
+            str, Tuple[float, Dict[Tuple[int, int], str], Dict[int, str]]
+        ] = {}
+
+    @staticmethod
+    async def _request_json(
+        client: httpx.AsyncClient,
+        method: str,
+        urls: List[str],
+        api_key: str,
+        json_body: Optional[Dict[str, Any]] = None,
+        timeout: float = 10.0,
+    ) -> Tuple[Optional[Any], Optional[int]]:
+        headers = {
+            "X-API-KEY": api_key,
+            "Accept": "application/json",
+        }
+        last_status: Optional[int] = None
+        for url in urls:
+            try:
+                if method == "POST":
+                    resp = await client.post(url, headers=headers, json=json_body, timeout=timeout)
+                else:
+                    resp = await client.get(url, headers=headers, timeout=timeout)
+                last_status = resp.status_code
+                if resp.status_code == 200:
+                    try:
+                        return resp.json(), 200
+                    except Exception:
+                        pass
+            except Exception as exc:
+                logger.debug("UniFi %s %s failed: %s", method, url, exc)
+        return None, last_status
+
+    async def _fetch_dpi_dictionary(
+        self,
+        client: httpx.AsyncClient,
+        host: str,
+        api_key: str,
+        site: str,
+    ) -> Tuple[Dict[Tuple[int, int], str], Dict[int, str]]:
+        cache_key = f"{host}:{site}"
+        now_mono = time.monotonic()
+        cached = self._dpi_dict_cache.get(cache_key)
+        if cached and (now_mono - cached[0]) < 21600.0:
+            return cached[1], cached[2]
+
+        base_url = host if host.startswith("http") else f"https://{host}"
+        base_url = base_url.rstrip("/")
+        dyn_apps: Dict[Tuple[int, int], str] = {}
+        dyn_cats: Dict[int, str] = {}
+
+        candidates = [
+            f"{base_url}/proxy/network/v2/api/site/{site}/dpi/apps",
+            f"{base_url}/v2/api/site/{site}/dpi/apps",
+            f"{base_url}/proxy/network/api/s/{site}/rest/dpi",
+            f"{base_url}/api/s/{site}/rest/dpi",
+        ]
+        for url in candidates:
+            payload, status_code = await self._request_json(
+                client, "GET", [url], api_key, timeout=6.0
+            )
+            if status_code != 200 or payload is None:
+                continue
+            items: List[Any] = []
+            if isinstance(payload, list):
+                items = payload
+            elif isinstance(payload, dict):
+                if isinstance(payload.get("data"), list):
+                    items = payload["data"]
+                if isinstance(payload.get("applications"), list):
+                    items.extend(payload["applications"])
+                if isinstance(payload.get("categories"), list):
+                    for c_item in payload["categories"]:
+                        if isinstance(c_item, dict):
+                            cid = _safe_opt_int(c_item.get("id", c_item.get("cat")))
+                            cname = str(c_item.get("name") or "").strip()
+                            if cid is not None and cname:
+                                dyn_cats[cid] = cname
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                cid = _safe_opt_int(it.get("cat", it.get("category", it.get("category_id"))))
+                aid = _safe_opt_int(it.get("app", it.get("id", it.get("application_id"))))
+                name = str(it.get("name") or it.get("application_name") or "").strip()
+                cname = str(it.get("category_name") or it.get("cat_name") or "").strip()
+                if cid is not None and cname and cid not in dyn_cats:
+                    dyn_cats[cid] = cname
+                if aid is not None and name:
+                    if aid > 65535 and cid is None:
+                        cid = aid >> 16
+                        aid = aid & 0xFFFF
+                    if cid is not None:
+                        dyn_apps[(cid, aid)] = name
+            if dyn_apps or dyn_cats:
+                break
+
+        self._dpi_dict_cache[cache_key] = (now_mono, dyn_apps, dyn_cats)
+        return dyn_apps, dyn_cats
+
+    async def _fetch_dpi_applications(
+        self,
+        client: httpx.AsyncClient,
+        host: str,
+        api_key: str,
+        site: str,
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        base_url = host if host.startswith("http") else f"https://{host}"
+        base_url = base_url.rstrip("/")
+        dyn_apps, dyn_cats = await self._fetch_dpi_dictionary(client, host, api_key, site)
+
+        merged: Dict[str, Dict[str, Any]] = {}
+        client_sets: Dict[str, Set[str]] = {}
+        used_endpoint = ""
+        last_status: Optional[int] = None
+
+        def _add_entry(
+            item: Dict[str, Any],
+            source_tag: str,
+            cat_only: bool = False,
+            client_mac: Optional[str] = None,
+        ) -> None:
+            cat_id = _safe_opt_int(item.get("cat", item.get("category", item.get("category_id"))))
+            app_id = _safe_opt_int(item.get("app", item.get("application", item.get("application_id"))))
+            if app_id is not None and app_id > 65535 and cat_id is None:
+                cat_id = app_id >> 16
+                app_id = app_id & 0xFFFF
+
+            rx_b = max(0, _safe_int(item.get("rx_bytes", item.get("bytes_received", item.get("rx")))))
+            tx_b = max(0, _safe_int(item.get("tx_bytes", item.get("bytes_transmitted", item.get("tx")))))
+            if rx_b == 0 and tx_b == 0:
+                rx_b = max(0, _safe_int(item.get("bytes", item.get("total_bytes"))))
+            total_b = rx_b + tx_b
+            if total_b <= 0:
+                return
+
+            raw_name = str(
+                item.get("application_name")
+                or item.get("app_name")
+                or item.get("name")
+                or ""
+            ).strip()
+            raw_cat = str(item.get("category_name") or item.get("cat_name") or "").strip()
+            app_name, cat_name = resolve_dpi_names(
+                cat_id,
+                None if cat_only else app_id,
+                raw_name=raw_name,
+                raw_cat=raw_cat,
+                dynamic_apps=dyn_apps,
+                dynamic_cats=dyn_cats,
+            )
+
+            if cat_only:
+                app_key = f"cat:{cat_id if cat_id is not None else cat_name.lower()}"
+                app_name = cat_name
+            elif app_id is not None:
+                app_key = f"{cat_id if cat_id is not None else -1}:{app_id}"
+            else:
+                app_key = f"name:{app_name.lower()}"
+
+            known_c = _safe_int(item.get("known_clients", item.get("num_clients", 0)))
+            if known_c == 0 and isinstance(item.get("clients"), list):
+                known_c = len(item["clients"])
+
+            cur = merged.get(app_key)
+            if cur is None:
+                merged[app_key] = {
+                    "app_key": app_key,
+                    "app_id": None if cat_only else app_id,
+                    "cat_id": cat_id,
+                    "app_name": app_name,
+                    "category_name": cat_name,
+                    "rx_bytes": rx_b,
+                    "tx_bytes": tx_b,
+                    "total_bytes": total_b,
+                    "known_clients": known_c,
+                    "source": source_tag,
+                }
+            else:
+                cur["rx_bytes"] += rx_b
+                cur["tx_bytes"] += tx_b
+                cur["total_bytes"] += total_b
+                cur["known_clients"] = max(cur["known_clients"], known_c)
+
+            if client_mac:
+                client_sets.setdefault(app_key, set()).add(client_mac)
+
+        def _extract_list(payload: Any, keys: Tuple[str, ...]) -> List[Dict[str, Any]]:
+            if isinstance(payload, list):
+                return [x for x in payload if isinstance(x, dict)]
+            if isinstance(payload, dict):
+                for k in keys:
+                    val = payload.get(k)
+                    if isinstance(val, list):
+                        return [x for x in val if isinstance(x, dict)]
+            return []
+
+        # 1. Classic site DPI breakdown (by_app)
+        sitedpi_urls = [
+            f"{base_url}/proxy/network/api/s/{site}/stat/sitedpi",
+            f"{base_url}/api/s/{site}/stat/sitedpi",
+        ]
+        for method, urls, body in (
+            ("POST", sitedpi_urls, {"type": "by_app"}),
+            ("GET", [f"{u}?type=by_app" for u in sitedpi_urls], None),
+        ):
+            payload, st = await self._request_json(client, method, urls, api_key, json_body=body)
+            if st is not None:
+                last_status = st
+            data_blocks = _extract_list(payload, ("data",))
+            for block in data_blocks:
+                for entry in _extract_list(block, ("by_app", "applications")):
+                    _add_entry(entry, "sitedpi")
+                if not block.get("by_app") and (
+                    "app" in block or "application" in block or "application_name" in block
+                ):
+                    _add_entry(block, "sitedpi")
+            if merged:
+                used_endpoint = "stat/sitedpi"
+                break
+
+        # 2. Modern UniFi v2 traffic endpoints
+        if not merged:
+            v2_urls = [
+                f"{base_url}/proxy/network/v2/api/site/{site}/traffic/apps",
+                f"{base_url}/proxy/network/v2/api/site/{site}/traffic?includeUnidentified=true",
+                f"{base_url}/v2/api/site/{site}/traffic/apps",
+                f"{base_url}/v2/api/site/{site}/traffic?includeUnidentified=true",
+            ]
+            for url in v2_urls:
+                payload, st = await self._request_json(client, "GET", [url], api_key)
+                if st is not None:
+                    last_status = st
+                entries = _extract_list(
+                    payload, ("data", "traffic", "applications", "by_app")
+                )
+                for entry in entries:
+                    if isinstance(entry.get("by_app"), list):
+                        for sub in entry["by_app"]:
+                            if isinstance(sub, dict):
+                                _add_entry(sub, "v2_traffic")
+                    else:
+                        _add_entry(entry, "v2_traffic")
+                if merged:
+                    used_endpoint = "v2/traffic"
+                    break
+
+        # 3. Per-client DPI aggregation fallback (stat/stadpi)
+        if not merged:
+            stadpi_urls = [
+                f"{base_url}/proxy/network/api/s/{site}/stat/stadpi",
+                f"{base_url}/api/s/{site}/stat/stadpi",
+            ]
+            payload, st = await self._request_json(
+                client, "POST", stadpi_urls, api_key, json_body={"type": "by_app"}
+            )
+            if st is not None:
+                last_status = st
+            for c_block in _extract_list(payload, ("data",)):
+                cmac = str(c_block.get("mac") or "").strip().lower() or None
+                for entry in _extract_list(c_block, ("by_app",)):
+                    _add_entry(entry, "stadpi", client_mac=cmac)
+            if merged:
+                used_endpoint = "stat/stadpi"
+
+        # 4. Category-level DPI fallback (by_cat)
+        if not merged:
+            payload, st = await self._request_json(
+                client, "POST", sitedpi_urls, api_key, json_body={"type": "by_cat"}
+            )
+            if st is not None:
+                last_status = st
+            for block in _extract_list(payload, ("data",)):
+                for entry in _extract_list(block, ("by_cat",)):
+                    _add_entry(entry, "sitedpi_cat", cat_only=True)
+            if merged:
+                used_endpoint = "stat/sitedpi (by_cat)"
+
+        for app_key, macs in client_sets.items():
+            if app_key in merged and macs:
+                merged[app_key]["known_clients"] = max(merged[app_key]["known_clients"], len(macs))
+
+        apps = sorted(merged.values(), key=lambda x: x["total_bytes"], reverse=True)[:50]
+        now_iso = datetime.now(timezone.utc).isoformat()
+        if apps:
+            status_dict = {
+                "ok": True,
+                "endpoint": used_endpoint,
+                "http_status": 200,
+                "app_count": len(apps),
+                "message": f"Collected {len(apps)} applications via {used_endpoint}.",
+                "updated_at": now_iso,
+            }
+        elif last_status in (401, 403):
+            status_dict = {
+                "ok": False,
+                "endpoint": used_endpoint or "stat/sitedpi",
+                "http_status": last_status,
+                "app_count": 0,
+                "message": (
+                    f"UDM Pro returned HTTP {last_status} for DPI endpoints using X-API-KEY "
+                    "(this firmware may require Traffic Identification enabled or session auth for DPI stats)."
+                ),
+                "updated_at": now_iso,
+            }
+        else:
+            status_dict = {
+                "ok": last_status == 200,
+                "endpoint": used_endpoint or "stat/sitedpi",
+                "http_status": last_status,
+                "app_count": 0,
+                "message": (
+                    "No application traffic reported by UniFi controller. Verify Traffic Identification "
+                    "is enabled in UniFi Network Settings."
+                ),
+                "updated_at": now_iso,
+            }
+        return apps, status_dict
 
     @staticmethod
     async def _fetch_endpoint(
@@ -101,6 +423,7 @@ class UniFiCollector:
                 health_data = await self._fetch_endpoint(client, host, api_key, site, "stat/health")
                 device_data = await self._fetch_endpoint(client, host, api_key, site, "stat/device")
                 client_data = await self._fetch_endpoint(client, host, api_key, site, "stat/sta")
+                dpi_apps, dpi_status = await self._fetch_dpi_applications(client, host, api_key, site)
 
             if not health_data and not device_data:
                 logger.warning("No telemetry returned from UniFi host (%s).", host)
@@ -460,6 +783,63 @@ class UniFiCollector:
                     online_devices,
                     json.dumps(subsystems),
                 )
+
+                try:
+                    if dpi_apps:
+                        active_keys: List[str] = []
+                        for app_row in dpi_apps:
+                            active_keys.append(str(app_row["app_key"]))
+                            await conn.execute(
+                                """
+                                INSERT INTO unifi_dpi_applications (
+                                    site_name, app_key, app_id, cat_id, app_name, category_name,
+                                    rx_bytes, tx_bytes, total_bytes, known_clients, source, last_seen
+                                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
+                                ON CONFLICT (site_name, app_key) DO UPDATE SET
+                                    app_id = EXCLUDED.app_id,
+                                    cat_id = EXCLUDED.cat_id,
+                                    app_name = EXCLUDED.app_name,
+                                    category_name = EXCLUDED.category_name,
+                                    rx_bytes = EXCLUDED.rx_bytes,
+                                    tx_bytes = EXCLUDED.tx_bytes,
+                                    total_bytes = EXCLUDED.total_bytes,
+                                    known_clients = EXCLUDED.known_clients,
+                                    source = EXCLUDED.source,
+                                    last_seen = NOW()
+                                """,
+                                site,
+                                app_row["app_key"],
+                                app_row["app_id"],
+                                app_row["cat_id"],
+                                app_row["app_name"],
+                                app_row["category_name"],
+                                int(app_row["rx_bytes"]),
+                                int(app_row["tx_bytes"]),
+                                int(app_row["total_bytes"]),
+                                int(app_row["known_clients"]),
+                                str(app_row["source"]),
+                            )
+                        await conn.execute(
+                            """
+                            DELETE FROM unifi_dpi_applications
+                            WHERE site_name = $1
+                              AND NOT (app_key = ANY($2::text[]))
+                            """,
+                            site,
+                            active_keys,
+                        )
+                    await conn.execute(
+                        """
+                        INSERT INTO app_settings (key, value, updated_at)
+                        VALUES ('unifi_dpi_status', $1::jsonb, NOW())
+                        ON CONFLICT (key) DO UPDATE SET
+                            value = EXCLUDED.value,
+                            updated_at = NOW()
+                        """,
+                        json.dumps(dpi_status),
+                    )
+                except Exception as exc:
+                    logger.debug("UniFi DPI storage skipped: %s", exc)
 
             last_summary = {
                 "gateway_name": gateway_name,

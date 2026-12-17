@@ -1739,6 +1739,36 @@ interface MonthlyDataUsage {
   days: MonthlyDataUsageDay[];
 }
 
+interface TopApplicationItem {
+  app_key: string;
+  app_id: number | null;
+  cat_id: number | null;
+  app_name: string;
+  category_name: string;
+  rx_bytes: number;
+  tx_bytes: number;
+  total_bytes: number;
+  share_pct: number;
+  known_clients: number;
+  source: string;
+  last_seen: string | null;
+}
+
+interface TopApplicationsPayload {
+  has_controller: boolean;
+  total_bytes: number;
+  total_apps: number;
+  status?: {
+    ok?: boolean;
+    endpoint?: string;
+    http_status?: number | null;
+    app_count?: number;
+    message?: string;
+    updated_at?: string;
+  } | null;
+  items: TopApplicationItem[];
+}
+
 interface OverviewPayload {
   gateway: GatewayMetrics | null;
   wan_series: Array<{
@@ -1757,6 +1787,7 @@ interface OverviewPayload {
   live_series?: LiveTrafficSample[];
   wan_icmp?: WanIcmpStatus | null;
   monthly_usage?: MonthlyDataUsage | null;
+  top_applications?: TopApplicationsPayload | null;
   unifi_devices: Array<{
     device_id?: number | null;
     mac: string;
@@ -4628,6 +4659,8 @@ export const App: React.FC = () => {
   const [loadingOverviewRange, setLoadingOverviewRange] = useState(false);
   const overviewTrafficReqIdRef = useRef<number>(0);
   const overviewRangeMountedRef = useRef(false);
+  const [topAppsView, setTopAppsView] = useState<"apps" | "categories">("apps");
+  const [showAllTopApps, setShowAllTopApps] = useState(false);
   const [interfaces, setInterfaces] = useState<SNMPInterface[]>([]);
   const [snmpTelemetry, setSnmpTelemetry] = useState<SNMPTelemetryPayload | null>(null);
   const [snmpTelemetryRange, setSnmpTelemetryRange] = useState<"1h" | "6h" | "24h" | "7d" | "30d">(
@@ -9360,6 +9393,220 @@ export const App: React.FC = () => {
                           );
                         })}
                       </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            {(() => {
+              const ta = overview?.top_applications;
+              const rawItems = ta?.items || [];
+              if (!ta || (!ta.has_controller && rawItems.length === 0)) return null;
+
+              const catColors = [
+                "#38BDF8",
+                "#A78BFA",
+                "#10B981",
+                "#F59E0B",
+                "#F43F5E",
+                "#22D3EE",
+                "#818CF8",
+                "#FB923C",
+              ];
+              const categoryColor = (catName: string): string => {
+                let hash = 0;
+                for (let i = 0; i < catName.length; i++) {
+                  hash = (hash * 31 + catName.charCodeAt(i)) | 0;
+                }
+                return catColors[Math.abs(hash) % catColors.length];
+              };
+
+              const catRows = (() => {
+                const byCat = new Map<
+                  string,
+                  {
+                    key: string;
+                    name: string;
+                    sub: string;
+                    rx_bytes: number;
+                    tx_bytes: number;
+                    total_bytes: number;
+                    clients: number;
+                    appCount: number;
+                  }
+                >();
+                for (const it of rawItems) {
+                  const cname = it.category_name || "Other";
+                  const cur = byCat.get(cname);
+                  if (!cur) {
+                    byCat.set(cname, {
+                      key: cname,
+                      name: cname,
+                      sub: "1 app",
+                      rx_bytes: it.rx_bytes,
+                      tx_bytes: it.tx_bytes,
+                      total_bytes: it.total_bytes,
+                      clients: it.known_clients,
+                      appCount: 1,
+                    });
+                  } else {
+                    cur.rx_bytes += it.rx_bytes;
+                    cur.tx_bytes += it.tx_bytes;
+                    cur.total_bytes += it.total_bytes;
+                    cur.clients = Math.max(cur.clients, it.known_clients);
+                    cur.appCount += 1;
+                    cur.sub = `${cur.appCount} apps`;
+                  }
+                }
+                return Array.from(byCat.values()).sort((a, b) => b.total_bytes - a.total_bytes);
+              })();
+
+              const grandTotal = Math.max(
+                1,
+                ta.total_bytes || rawItems.reduce((s, r) => s + r.total_bytes, 0),
+              );
+              const allRows =
+                topAppsView === "categories"
+                  ? catRows.map((c) => ({
+                      ...c,
+                      share_pct: Math.round((c.total_bytes / grandTotal) * 1000) / 10,
+                      color: categoryColor(c.name),
+                    }))
+                  : rawItems.map((it) => ({
+                      key: it.app_key,
+                      name: it.app_name,
+                      sub: it.category_name || "Other",
+                      rx_bytes: it.rx_bytes,
+                      tx_bytes: it.tx_bytes,
+                      total_bytes: it.total_bytes,
+                      clients: it.known_clients,
+                      share_pct: it.share_pct,
+                      color: categoryColor(it.category_name || it.app_name),
+                    }));
+
+              const visibleRows = showAllTopApps ? allRows : allRows.slice(0, 8);
+              const topItemBytes = Math.max(1, allRows[0]?.total_bytes || 1);
+
+              return (
+                <div className="rounded-xl border border-slate-800 bg-[#111827] p-5">
+                  <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-sm font-semibold text-white">Top Applications</h3>
+                        {rawItems.length > 0 && (
+                          <span className="rounded border border-slate-700/80 bg-[#090D16] px-2 py-0.5 font-mono-tabular text-[11px] text-slate-300">
+                            {formatBytes(Math.round(ta.total_bytes))} • {ta.total_apps || rawItems.length} apps
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-xs text-slate-400">
+                        UniFi Dream Machine Deep Packet Inspection (DPI) traffic breakdown
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {rawItems.length > 0 && (
+                        <div className="inline-flex items-center rounded-md border border-slate-800 bg-[#090D16] p-0.5 text-[11px] font-medium">
+                          <button
+                            type="button"
+                            onClick={() => setTopAppsView("apps")}
+                            className={`rounded px-2 py-0.5 transition ${
+                              topAppsView === "apps"
+                                ? "bg-slate-800 text-white"
+                                : "text-slate-400 hover:text-slate-200"
+                            }`}
+                          >
+                            Applications
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setTopAppsView("categories")}
+                            className={`rounded px-2 py-0.5 transition ${
+                              topAppsView === "categories"
+                                ? "bg-slate-800 text-white"
+                                : "text-slate-400 hover:text-slate-200"
+                            }`}
+                          >
+                            Categories
+                          </button>
+                        </div>
+                      )}
+                      {allRows.length > 8 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowAllTopApps((v) => !v)}
+                          className="rounded border border-slate-700/80 bg-[#090D16] px-2.5 py-1 text-[11px] font-medium text-slate-300 transition hover:border-slate-600 hover:text-white"
+                        >
+                          {showAllTopApps ? "Show Top 8" : `Show All (${allRows.length})`}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {visibleRows.length > 0 ? (
+                    <div className="grid grid-cols-1 gap-x-6 gap-y-3 md:grid-cols-2">
+                      {visibleRows.map((row, idx) => {
+                        const barWidthPct = Math.min(
+                          100,
+                          Math.max(2, (row.total_bytes / topItemBytes) * 100),
+                        );
+                        const rxPct =
+                          row.total_bytes > 0 ? (row.rx_bytes / row.total_bytes) * 100 : 100;
+                        const txPct = Math.max(0, 100 - rxPct);
+                        const rowTip = `${row.name} (${row.sub}) • Total ${formatBytes(Math.round(row.total_bytes))} (↓ ${formatBytes(Math.round(row.rx_bytes))} / ↑ ${formatBytes(Math.round(row.tx_bytes))})`;
+                        return (
+                          <div key={row.key} title={rowTip} className="space-y-1.5">
+                            <div className="flex items-center justify-between gap-2 text-xs">
+                              <div className="flex min-w-0 items-center gap-2">
+                                <span className="w-4 shrink-0 font-mono-tabular text-[11px] text-slate-500">
+                                  {idx + 1}
+                                </span>
+                                <span
+                                  className="h-2 w-2 shrink-0 rounded-full"
+                                  style={{ backgroundColor: row.color }}
+                                />
+                                <span className="truncate font-medium text-white">{row.name}</span>
+                                <span className="hidden truncate text-[11px] text-slate-400 sm:inline">
+                                  {row.sub}
+                                  {row.clients > 0 ? ` • ${row.clients} client${row.clients === 1 ? "" : "s"}` : ""}
+                                </span>
+                              </div>
+                              <div className="flex shrink-0 items-baseline gap-2 font-mono-tabular">
+                                <span className="font-semibold text-slate-100">
+                                  {formatBytes(Math.round(row.total_bytes))}
+                                </span>
+                                <span className="w-[4.5ch] text-right text-[11px] text-slate-400">
+                                  {row.share_pct.toFixed(1)}%
+                                </span>
+                              </div>
+                            </div>
+                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800/90">
+                              <div
+                                style={{ width: `${barWidthPct.toFixed(2)}%` }}
+                                className="flex h-full overflow-hidden rounded-full"
+                              >
+                                {row.rx_bytes > 0 && (
+                                  <div
+                                    style={{ width: `${rxPct.toFixed(2)}%` }}
+                                    className="h-full bg-sky-400/85"
+                                  />
+                                )}
+                                {row.tx_bytes > 0 && (
+                                  <div
+                                    style={{ width: `${txPct.toFixed(2)}%` }}
+                                    className="h-full bg-violet-400/85"
+                                  />
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="rounded-lg border border-slate-800/80 bg-[#090D16] px-4 py-3 text-xs text-slate-400">
+                      {ta.status?.message ||
+                        "Waiting for next UniFi controller poll cycle to collect DPI application traffic. Ensure Traffic Identification is enabled in UniFi Network Settings."}
                     </div>
                   )}
                 </div>

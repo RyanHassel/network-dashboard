@@ -3596,6 +3596,96 @@ async def _query_monthly_data_usage(
     return result
 
 
+async def _query_top_applications(
+    conn: asyncpg.Connection,
+    limit: int = 20,
+) -> Dict[str, Any]:
+    """Reads stored UniFi DPI top applications and status metadata."""
+    has_controller = False
+    dpi_status: Optional[Dict[str, Any]] = None
+    rows: List[Any] = []
+    grand_total = 0
+    total_apps = 0
+
+    try:
+        has_controller = bool(
+            await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM unifi_controllers_config WHERE enabled = TRUE)"
+            )
+        )
+    except Exception:
+        has_controller = False
+
+    try:
+        raw_status = await conn.fetchval(
+            "SELECT value FROM app_settings WHERE key = 'unifi_dpi_status'"
+        )
+        if raw_status:
+            parsed_status = (
+                json.loads(raw_status) if isinstance(raw_status, str) else raw_status
+            )
+            if isinstance(parsed_status, dict):
+                dpi_status = parsed_status
+    except Exception:
+        dpi_status = None
+
+    try:
+        totals_row = await conn.fetchrow(
+            """
+            SELECT COALESCE(SUM(total_bytes), 0)::bigint AS grand_total,
+                   COUNT(*)::int AS total_apps
+            FROM unifi_dpi_applications
+            """
+        )
+        if totals_row:
+            grand_total = int(totals_row["grand_total"] or 0)
+            total_apps = int(totals_row["total_apps"] or 0)
+
+        rows = list(
+            await conn.fetch(
+                """
+                SELECT app_key, app_id, cat_id, app_name, category_name,
+                       rx_bytes, tx_bytes, total_bytes, known_clients, source, last_seen
+                FROM unifi_dpi_applications
+                ORDER BY total_bytes DESC
+                LIMIT $1
+                """,
+                max(1, min(100, int(limit))),
+            )
+        )
+    except Exception:
+        rows = []
+
+    items: List[Dict[str, Any]] = []
+    for r in rows:
+        t_bytes = int(r["total_bytes"] or 0)
+        share_pct = round((t_bytes / grand_total) * 100.0, 1) if grand_total > 0 else 0.0
+        items.append(
+            {
+                "app_key": r["app_key"],
+                "app_id": r["app_id"],
+                "cat_id": r["cat_id"],
+                "app_name": r["app_name"],
+                "category_name": r["category_name"] or "Other",
+                "rx_bytes": int(r["rx_bytes"] or 0),
+                "tx_bytes": int(r["tx_bytes"] or 0),
+                "total_bytes": t_bytes,
+                "share_pct": share_pct,
+                "known_clients": int(r["known_clients"] or 0),
+                "source": r["source"] or "sitedpi",
+                "last_seen": r["last_seen"].isoformat() if r.get("last_seen") else None,
+            }
+        )
+
+    return {
+        "has_controller": has_controller,
+        "total_bytes": grand_total,
+        "total_apps": total_apps,
+        "status": dpi_status,
+        "items": items,
+    }
+
+
 @app.get("/api/overview")
 async def get_pulse_overview(
     range_key: str = Query(default="1d", alias="range"),
@@ -3631,6 +3721,7 @@ async def get_pulse_overview(
             month_start_iso=month_start,
             tz_offset_min=tz_offset_min,
         )
+        top_applications = await _query_top_applications(conn, limit=50)
 
         unifi_devs = await conn.fetch(
             """
@@ -3712,6 +3803,7 @@ async def get_pulse_overview(
         "live_series": await _read_live_traffic_series(120),
         "wan_icmp": await _read_wan_icmp(),
         "monthly_usage": monthly_usage,
+        "top_applications": top_applications,
         "unifi_devices": devices_list,
         "snmp_devices": snmp_list,
         "scanner_summary": dict(host_counts) if host_counts else {"online_hosts": 0, "total_discovered": 0},
@@ -3751,6 +3843,15 @@ async def get_overview_traffic(
         "overview_graph_settings": overview_graph_settings,
         "overview_graph_source": overview_graph_source,
     }
+
+
+@app.get("/api/unifi/applications")
+async def get_unifi_applications(
+    limit: int = Query(default=50, ge=1, le=100),
+) -> Dict[str, Any]:
+    pool = _get_pool()
+    async with pool.acquire() as conn:
+        return await _query_top_applications(conn, limit=limit)
 
 
 @app.get("/api/snmp/interfaces")

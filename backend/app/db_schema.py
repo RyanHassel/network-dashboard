@@ -106,6 +106,25 @@ ALTER TABLE snmp_devices ADD COLUMN IF NOT EXISTS first_polled TIMESTAMPTZ DEFAU
 ALTER TABLE unifi_devices ADD COLUMN IF NOT EXISTS serial_number TEXT;
 ALTER TABLE unifi_devices ADD COLUMN IF NOT EXISTS lan_ip TEXT;
 
+CREATE TABLE IF NOT EXISTS unifi_dpi_applications (
+    site_name     TEXT NOT NULL DEFAULT 'default',
+    app_key       TEXT NOT NULL,
+    app_id        INT,
+    cat_id        INT,
+    app_name      TEXT NOT NULL,
+    category_name TEXT NOT NULL DEFAULT 'Other',
+    rx_bytes      BIGINT NOT NULL DEFAULT 0,
+    tx_bytes      BIGINT NOT NULL DEFAULT 0,
+    total_bytes   BIGINT NOT NULL DEFAULT 0,
+    known_clients INT NOT NULL DEFAULT 0,
+    source        TEXT NOT NULL DEFAULT 'sitedpi',
+    last_seen     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (site_name, app_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_unifi_dpi_apps_total
+    ON unifi_dpi_applications (total_bytes DESC);
+
 CREATE TABLE IF NOT EXISTS custom_mibs (
     id             SERIAL PRIMARY KEY,
     module_name    TEXT NOT NULL UNIQUE,
