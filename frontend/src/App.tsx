@@ -1824,6 +1824,109 @@ function formatBps(bps: number | undefined | null): string {
   return `${val.toFixed(0)} bps`;
 }
 
+function formatBpsParts(bps: number | undefined | null): { value: string; unit: string } {
+  const val = Number(bps || 0);
+  if (val >= 1_000_000_000) return { value: (val / 1_000_000_000).toFixed(2), unit: "Gbps" };
+  if (val >= 1_000_000) return { value: (val / 1_000_000).toFixed(2), unit: "Mbps" };
+  if (val >= 1_000) return { value: (val / 1_000).toFixed(1), unit: "Kbps" };
+  return { value: val.toFixed(0), unit: "bps" };
+}
+
+const AnimatedBpsValue: React.FC<{
+  bps: number | null;
+  valueClassName?: string;
+  unitClassName?: string;
+}> = ({ bps, valueClassName = "", unitClassName = "" }) => {
+  const [displayBps, setDisplayBps] = useState<number>(bps ?? 0);
+  const displayedRef = useRef<number>(bps ?? 0);
+  const targetRef = useRef<number>(bps ?? 0);
+  const hasInitialRef = useRef<boolean>(bps !== null);
+  const rafIdRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (bps === null) {
+      if (rafIdRef.current) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = 0;
+      }
+      hasInitialRef.current = false;
+      return;
+    }
+
+    const nextTarget = Math.max(0, Number(bps) || 0);
+    targetRef.current = nextTarget;
+
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+
+    if (!hasInitialRef.current || reducedMotion) {
+      hasInitialRef.current = true;
+      displayedRef.current = nextTarget;
+      setDisplayBps(nextTarget);
+      return;
+    }
+
+    if (Math.abs(nextTarget - displayedRef.current) <= Math.max(1, nextTarget * 0.002)) {
+      displayedRef.current = nextTarget;
+      setDisplayBps(nextTarget);
+      return;
+    }
+
+    if (rafIdRef.current) return;
+
+    let lastTime = performance.now();
+    const step = (now: number) => {
+      const dtMs = Math.min(64, Math.max(0, now - lastTime));
+      lastTime = now;
+      const target = targetRef.current;
+      const cur = displayedRef.current;
+      const diff = target - cur;
+      const thresh = Math.max(1, target * 0.002);
+
+      if (Math.abs(diff) <= thresh) {
+        displayedRef.current = target;
+        setDisplayBps(target);
+        rafIdRef.current = 0;
+        return;
+      }
+
+      const alpha = 1 - Math.exp(-dtMs / 160);
+      const nextVal = cur + diff * alpha;
+      displayedRef.current = nextVal;
+      setDisplayBps(nextVal);
+      rafIdRef.current = window.requestAnimationFrame(step);
+    };
+
+    rafIdRef.current = window.requestAnimationFrame(step);
+  }, [bps]);
+
+  useEffect(() => {
+    return () => {
+      if (rafIdRef.current) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = 0;
+      }
+    };
+  }, []);
+
+  if (bps === null) {
+    return (
+      <span className="inline-flex items-baseline gap-1.5 font-mono-tabular">
+        <span className={valueClassName}>—</span>
+      </span>
+    );
+  }
+
+  const parts = formatBpsParts(displayBps);
+  return (
+    <span className="inline-flex items-baseline gap-1.5 font-mono-tabular">
+      <span className={valueClassName}>{parts.value}</span>
+      <span className={unitClassName}>{parts.unit}</span>
+    </span>
+  );
+};
+
 function formatAxisMbps(bps: number | undefined | null): string {
   const mbps = Number(bps || 0) / 1_000_000;
   if (mbps <= 0) return "0";
@@ -5771,7 +5874,7 @@ export const App: React.FC = () => {
     const merged = Array.from(byTime.values()).sort(
       (a, b) => new Date(a.time).getTime() - new Date(b.time).getTime(),
     );
-    return merged.slice(-180);
+    return merged.slice(-240);
   };
 
   const fetchOverview = async () => {
@@ -6595,11 +6698,12 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (wsConnected || activeTab !== "pulse" || overviewGraphMode !== "live") return;
+    if (wsConnected || activeTab !== "pulse") return;
     let cancelled = false;
     const pollLive = async () => {
       try {
-        const r = await fetch("/api/overview/live?limit=120", { cache: "no-store" });
+        const limit = overviewGraphMode === "live" ? 150 : 30;
+        const r = await fetch(`/api/overview/live?limit=${limit}`, { cache: "no-store" });
         if (!r.ok || cancelled) return;
         const data = await r.json();
         if (Array.isArray(data.live_series) && data.live_series.length > 0) {
@@ -6609,7 +6713,8 @@ export const App: React.FC = () => {
         // ignore
       }
     };
-    const timer = setInterval(pollLive, 2500);
+    pollLive();
+    const timer = setInterval(pollLive, 1000);
     return () => {
       cancelled = true;
       clearInterval(timer);
@@ -8578,35 +8683,21 @@ export const App: React.FC = () => {
                     {isCustomOverviewSource
                       ? `Custom Source: ${overviewGraphSource?.summary || "Selected Interfaces"} — ${
                           overviewGraphMode === "live"
-                            ? "real-time 2s traffic stream"
+                            ? "real-time 1s traffic stream"
                             : "historical throughput"
                         }`
                       : gw
                         ? `UniFi Gateway (${gw.gateway_name} • ${gw.wan_ip || "WAN"}) ${
                             overviewGraphMode === "live"
-                              ? "real-time 2s traffic stream"
+                              ? "real-time 1s traffic stream"
                               : "historical throughput"
                           }`
                         : overviewGraphMode === "live"
-                          ? "Aggregated real-time 2s traffic across all polled SNMP interfaces"
+                          ? "Aggregated real-time 1s traffic across all polled SNMP interfaces"
                           : "Aggregated inbound & outbound traffic across all polled SNMP network interfaces"}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-3">
-                  {currentRxBps !== null && currentTxBps !== null && (
-                    <div className="flex flex-wrap items-center gap-3 font-mono-tabular text-xs">
-                      <span className="text-sky-400">RX: {formatBps(currentRxBps)}</span>
-                      <span className="text-violet-400">TX: {formatBps(currentTxBps)}</span>
-                      {currentLatencyMs !== null && currentLatencyMs > 0 && (
-                        <span className="text-amber-400">
-                          Latency: {currentLatencyMs.toFixed(1)} ms
-                        </span>
-                      )}
-                      {latestClients !== null && latestClients > 0 && (
-                        <span className="text-slate-300">Clients: {latestClients}</span>
-                      )}
-                    </div>
-                  )}
                   <a
                     href="/settings"
                     onClick={(e) => {
@@ -8668,6 +8759,65 @@ export const App: React.FC = () => {
                       </button>
                     ))}
                   </div>
+                </div>
+              </div>
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-4 rounded-lg border border-slate-800/80 bg-[#090D16] px-4 py-3">
+                <div className="flex flex-wrap items-center gap-6 sm:gap-10">
+                  <div>
+                    <span className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                      <ArrowDown className="h-3.5 w-3.5 text-sky-400" />
+                      Download
+                    </span>
+                    <div className="mt-0.5">
+                      <AnimatedBpsValue
+                        bps={currentRxBps}
+                        valueClassName="text-2xl sm:text-3xl font-bold tracking-tight text-sky-400"
+                        unitClassName="text-sm font-semibold text-sky-300/80"
+                      />
+                    </div>
+                  </div>
+                  <div className="hidden h-10 w-px bg-slate-800/90 sm:block" aria-hidden="true" />
+                  <div>
+                    <span className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                      <ArrowUp className="h-3.5 w-3.5 text-violet-400" />
+                      Upload
+                    </span>
+                    <div className="mt-0.5">
+                      <AnimatedBpsValue
+                        bps={currentTxBps}
+                        valueClassName="text-2xl sm:text-3xl font-bold tracking-tight text-violet-400"
+                        unitClassName="text-sm font-semibold text-violet-300/80"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-5">
+                  {currentLatencyMs !== null && currentLatencyMs > 0 && (
+                    <div>
+                      <div className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                        Latency
+                      </div>
+                      <div className="mt-0.5 font-mono-tabular text-base font-semibold text-amber-400">
+                        {currentLatencyMs.toFixed(1)}{" "}
+                        <span className="text-xs font-medium text-amber-300/75">ms</span>
+                      </div>
+                    </div>
+                  )}
+                  {latestClients !== null && latestClients > 0 && (
+                    <div>
+                      <div className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                        Active Clients
+                      </div>
+                      <div className="mt-0.5 font-mono-tabular text-base font-semibold text-slate-200">
+                        {latestClients}
+                      </div>
+                    </div>
+                  )}
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 font-mono-tabular text-[10px] font-semibold uppercase tracking-wider text-emerald-400">
+                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
+                    LIVE • 1s
+                  </span>
                 </div>
               </div>
               <DualAreaSparkChart

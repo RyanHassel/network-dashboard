@@ -3370,7 +3370,7 @@ async def get_pulse_overview(
 
 @app.get("/api/overview/live")
 async def get_overview_live_series(
-    limit: int = Query(default=120, ge=10, le=180),
+    limit: int = Query(default=120, ge=10, le=240),
 ) -> Dict[str, Any]:
     return {"live_series": await _read_live_traffic_series(limit)}
 

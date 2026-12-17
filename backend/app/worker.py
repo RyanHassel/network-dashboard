@@ -36,7 +36,7 @@ UNIFI_POLL_INTERVAL = max(10, int(os.getenv("UNIFI_POLL_INTERVAL", "30") or 30))
 SNMP_POLL_INTERVAL = max(15, int(os.getenv("SNMP_POLL_INTERVAL", "60") or 60))
 ICMP_POLL_INTERVAL = max(10, int(os.getenv("ICMP_POLL_INTERVAL", "30") or 30))
 SUBNET_SCAN_MINUTES = max(1, int(os.getenv("SUBNET_SCAN_MINUTES", "15") or 15))
-LIVE_TRAFFIC_INTERVAL = max(1.0, min(10.0, float(os.getenv("LIVE_TRAFFIC_INTERVAL", "2") or 2)))
+LIVE_TRAFFIC_INTERVAL = max(0.5, min(10.0, float(os.getenv("LIVE_TRAFFIC_INTERVAL", "1") or 1)))
 
 
 def _pkg_version(name: str, default: str = "unknown") -> str:
@@ -443,7 +443,7 @@ async def live_traffic_loop(
                 if sample is not None:
                     encoded = json.dumps(sample)
                     await redis_client.lpush("netdash:live:traffic", encoded)
-                    await redis_client.ltrim("netdash:live:traffic", 0, 179)
+                    await redis_client.ltrim("netdash:live:traffic", 0, 239)
                     await redis_client.expire("netdash:live:traffic", 600)
                     await publish_event(redis_client, "traffic_tick", sample)
 
@@ -476,7 +476,7 @@ async def live_traffic_loop(
                 loop_info["detail"] = str(exc)[:160]
 
             elapsed = time.monotonic() - tick_start
-            remaining = max(0.2, LIVE_TRAFFIC_INTERVAL - elapsed)
+            remaining = max(0.1, LIVE_TRAFFIC_INTERVAL - elapsed)
             done, pending = await asyncio.wait(
                 [
                     asyncio.create_task(stop_event.wait()),
