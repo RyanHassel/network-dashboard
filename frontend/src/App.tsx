@@ -7662,17 +7662,6 @@ export const App: React.FC = () => {
                 <DownloadCloud className="h-3.5 w-3.5 shrink-0 text-amber-300" />
               )}
             </a>
-
-            <div className="flex items-center gap-1.5 rounded-md border border-slate-800 bg-[#111827] px-2.5 py-1.5 text-xs">
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  wsConnected ? "bg-emerald-400 animate-pulse" : "bg-amber-400"
-                }`}
-              />
-              <span className="font-mono-tabular text-slate-300">
-                {wsConnected ? "LIVE" : "POLL"}
-              </span>
-            </div>
           </div>
         </div>
 
@@ -8964,12 +8953,6 @@ export const App: React.FC = () => {
                                 ? "Network Traffic Overview (Last 7 Days)"
                                 : "Network Traffic Overview (Last 30 Days)"}
                     </h3>
-                    {overviewGraphMode === "live" && (
-                      <span className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 font-mono-tabular text-[10px] font-semibold text-emerald-400">
-                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                        LIVE
-                      </span>
-                    )}
                     {loadingOverviewRange && overviewGraphMode !== "live" && (
                       <RefreshCw className="h-3.5 w-3.5 animate-spin text-sky-400" />
                     )}
@@ -9030,7 +9013,6 @@ export const App: React.FC = () => {
                   <div className="inline-flex items-center rounded-md border border-slate-800 bg-[#090D16] p-0.5 text-[11px] font-medium">
                     {(
                       [
-                        { id: "live", label: "Live" },
                         { id: "1h", label: "1H" },
                         { id: "12h", label: "12H" },
                         { id: "1d", label: "1D" },
@@ -9172,10 +9154,6 @@ export const App: React.FC = () => {
                       </div>
                     </div>
                   )}
-                  <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 font-mono-tabular text-[10px] font-semibold uppercase tracking-wider text-emerald-400">
-                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
-                    LIVE • 1s
-                  </span>
                 </div>
               </div>
               <DualAreaSparkChart
